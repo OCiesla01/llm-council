@@ -19,3 +19,7 @@ data/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+
+# Claude Code local state
+.claude/hooks/.attempts
+.claude/settings.local.json

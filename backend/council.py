@@ -274,8 +274,8 @@ Title:"""
 
     messages = [{"role": "user", "content": title_prompt}]
 
-    # Use gemini-2.5-flash for title generation (fast and cheap)
-    response = await query_model("google/gemini-2.5-flash", messages, timeout=30.0)
+    # Use deepseek-v4.1-flash for title generation (fast and cheap)
+    response = await query_model("deepseek/deepseek-v4.1-flash-1017", messages, timeout=30.0)
 
     if response is None:
         # Fallback to a generic title

@@ -1,4 +1,12 @@
+@docs/WORKFLOW.md
+
 # CLAUDE.md - Technical Notes for LLM Council
+
+## Project Docs and Workflow
+
+- Spec (source of truth): `docs/DESIGN.pl.md` (PDF: `docs/DESIGN.pl.pdf`)
+- Current state: `docs/STATUS.md`
+- Rule: **One stage = one commit.**
 
 This file contains technical details, architectural decisions, and important implementation notes for future development sessions.
 
