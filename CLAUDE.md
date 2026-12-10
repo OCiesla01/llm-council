@@ -19,46 +19,57 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 ### Backend Structure (`backend/`)
 
 **`config.py`**
-- Contains `COUNCIL_MODELS` (list of OpenRouter model identifiers)
-- Contains `CHAIRMAN_MODEL` (model that synthesizes final answer)
+- `COUNCIL_MEMBERS`: list of `{id, provider, model, label}` built by `build_members()`. Ids are `m1..mN`; the same model may appear more than once (duplicates allowed). Labels are the model name after the last "/", with ` #2`, ` #3` suffixes for repeats.
+- `CHAIRMAN`: dict `{provider, model, label}`. Its results use member_id `"chairman"`.
+- `TITLE_MODEL`: model used for conversation titles.
 - Uses environment variable `OPENROUTER_API_KEY` from `.env`
-- Backend runs on **port 8001** (NOT 8000 - user had another app on 8000)
+- Backend runs on **port 8001** (NOT 8000 - user had another app on 8000), bound to 127.0.0.1
 
 **`openrouter.py`**
-- `query_model()`: Single async model query
-- `query_models_parallel()`: Parallel queries using `asyncio.gather()`
-- Returns dict with 'content' and optional 'reasoning_details'
-- Graceful degradation: returns None on failure, continues with successful responses
+- `query_model_with_error()`: Single async call, returns `(response, error)`
+- `query_model()`: Wrapper that returns only the response (or None)
+- `query_models_parallel()`: Parallel calls via `asyncio.gather()`; returns a list aligned with the input models as `(response, error)` tuples
+- Errors come from `safe_error_message()` (e.g. "HTTP 429 ...", "Timeout"); never request headers, URLs or bodies
+- Graceful degradation: a failed member gets an error entry, the others continue
 
-**`council.py`** - The Core Logic
-- `stage1_collect_responses()`: Parallel queries to all council models
+**`council.py`** - The Core Logic (works on members, results keyed by `member_id`)
+- `stage1_collect_responses()`: Parallel queries to all members; entries `{member_id, content, error}`
 - `stage2_collect_rankings()`:
-  - Anonymizes responses as "Response A, B, C, etc."
-  - Creates `label_to_model` mapping for de-anonymization
+  - Only members that answered Stage 1 rank; successful answers get bare labels "A, B, C, etc."
+  - Creates `label_to_member` mapping (e.g. `{"A": "m2"}`) for de-anonymization
   - Prompts models to evaluate and rank (with strict format requirements)
-  - Returns tuple: (rankings_list, label_to_model_dict)
-  - Each ranking includes both raw text and `parsed_ranking` list
-- `stage3_synthesize_final()`: Chairman synthesizes from all responses + rankings
+  - Returns tuple: (rankings_list, label_to_member_dict)
+  - Each ranking is `{member_id, content, parsed_ranking, error}`; `parsed_ranking` holds bare letters
+- `stage3_synthesize_final()`: Chairman synthesizes from successful responses + rankings; result has `member_id: "chairman"`
 - `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
-- `calculate_aggregate_rankings()`: Computes average rank position across all peer evaluations
+- `calculate_aggregate_rankings()`: Returns `[{member_id, avg_position, votes}]` sorted best first
 
 **`storage.py`**
 - JSON-based conversation storage in `data/conversations/`
-- Each conversation: `{id, created_at, messages[]}`
-- Assistant messages contain: `{role, stage1, stage2, stage3}`
-- Note: metadata (label_to_model, aggregate_rankings) is NOT persisted to storage, only returned via API
+- Each conversation: `{id, created_at, title, messages[]}`
+- Assistant messages contain: `{role, council, stage1, stage2, stage3, label_to_member, aggregate_rankings}`
+- `council` is the snapshot used for that message: `{members, chairman}`. Metadata is persisted, so it is visible after a page refresh.
 
 **`main.py`**
-- FastAPI app with CORS enabled for localhost:5173 and localhost:3000
-- POST `/api/conversations/{id}/message` returns metadata in addition to stages
-- Metadata includes: label_to_model mapping and aggregate_rankings
+- FastAPI app with CORS enabled only for http://localhost:5173
+- Streaming endpoint only: POST `/api/conversations/{id}/message/stream` (SSE). The old non-streaming POST `/api/conversations/{id}/message` was removed.
+- Stage events carry metadata: `stage1_complete` has `council`; `stage2_complete` has `label_to_member` and `aggregate_rankings`
+- Storage calls run via `asyncio.to_thread` so file I/O does not block the event loop
 
 ### Frontend Structure (`frontend/src/`)
 
 **`App.jsx`**
 - Main orchestration: manages conversations list and current conversation
 - Handles message sending and metadata storage
-- Important: metadata is stored in the UI state for display but not persisted to backend JSON
+- Metadata (`council`, `label_to_member`, `aggregate_rankings`) is stored on the assistant message, so it survives a page refresh
+- Handles old-format conversations (entries with `model`/`response`/`ranking` and no `council`) via `council.js`
+
+**`council.js`**
+- `resolveMember(council, memberId)`: finds a member (or the chairman) in the message's `council` snapshot
+- `describeEntry(entry, council)`: normalizes a stage entry to `{label, model, content, error}`; falls back to the legacy shape
+
+**`api.js`**
+- `API_BASE` is `http://127.0.0.1:8001` (must match `backend/main.py`)
 
 **`components/ChatInterface.jsx`**
 - Multiline textarea (3 rows, resizable)
@@ -71,7 +82,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`components/Stage2.jsx`**
 - **Critical Feature**: Tab view showing RAW evaluation text from each model
-- De-anonymization happens CLIENT-SIDE for display (models receive anonymous labels)
+- De-anonymization happens CLIENT-SIDE for display via `label_to_member` and `council.js` (models receive anonymous labels)
 - Shows "Extracted Ranking" below each evaluation so users can validate parsing
 - Aggregate rankings shown with average position and vote count
 - Explanatory text clarifies that boldface model names are for readability only
@@ -100,9 +111,9 @@ The Stage 2 prompt is very specific to ensure parseable output:
 This strict format allows reliable parsing while still getting thoughtful evaluations.
 
 ### De-anonymization Strategy
-- Models receive: "Response A", "Response B", etc.
-- Backend creates mapping: `{"Response A": "openai/gpt-5.1", ...}`
-- Frontend displays model names in **bold** for readability
+- Models receive: "Response A", "Response B", etc. (only successful Stage 1 answers get labels)
+- Backend creates mapping of bare letters to member ids: `{"A": "m2", "B": "m5"}`
+- Frontend resolves the member through the message's `council` snapshot and displays its label in **bold** for readability
 - Users see explanation that original evaluation used anonymous labels
 - This prevents bias while maintaining transparency
 
@@ -123,22 +134,22 @@ This strict format allows reliable parsing while still getting thoughtful evalua
 All backend modules use relative imports (e.g., `from .config import ...`) not absolute imports. This is critical for Python's module system to work correctly when running as `python -m backend.main`.
 
 ### Port Configuration
-- Backend: 8001 (changed from 8000 to avoid conflict)
-- Frontend: 5173 (Vite default)
-- Update both `backend/main.py` and `frontend/src/api.js` if changing
+- Backend: 127.0.0.1:8001 (changed from 8000 to avoid conflict)
+- Frontend: 5173 (Vite default); the only allowed CORS origin
+- Update `backend/main.py`, `frontend/src/api.js` and `start.sh` together if changing
 
 ### Markdown Rendering
 All ReactMarkdown components must be wrapped in `<div className="markdown-content">` for proper spacing. This class is defined globally in `index.css`.
 
 ### Model Configuration
-Models are hardcoded in `backend/config.py`. Chairman can be same or different from council members. The current default is Gemini as chairman per user preference.
+Council members and chairman are hardcoded in `backend/config.py`. The chairman can be the same model as a council member. The current chairman is `anthropic/claude-opus-5.5`.
 
 ## Common Gotchas
 
 1. **Module Import Errors**: Always run backend as `python -m backend.main` from project root, not from backend directory
 2. **CORS Issues**: Frontend must match allowed origins in `main.py` CORS middleware
 3. **Ranking Parse Failures**: If models don't follow format, fallback regex extracts any "Response X" patterns in order
-4. **Missing Metadata**: Metadata is ephemeral (not persisted), only available in API responses
+4. **Old Conversations**: Conversations saved before stage 1 lack `council` and `label_to_member`; `council.js` falls back to the legacy shape
 
 ## Future Enhancement Ideas
 
@@ -151,7 +162,7 @@ Models are hardcoded in `backend/config.py`. Chairman can be same or different f
 
 ## Testing Notes
 
-Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
+Tests live in `tests/`. Run `uv run pytest -q` from the repo root. Tests use mocks only; never add tests that call real providers.
 
 ## Data Flow Summary
 
@@ -166,7 +177,7 @@ Aggregate Rankings Calculation → [sorted by avg position]
     ↓
 Stage 3: Chairman synthesis with full context
     ↓
-Return: {stage1, stage2, stage3, metadata}
+Return (SSE events): stage1/2/3 results, with council, label_to_member and aggregate_rankings in metadata
     ↓
 Frontend: Display with tabs + validation UI
 ```

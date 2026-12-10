@@ -75,7 +75,9 @@ function App() {
         stage1: null,
         stage2: null,
         stage3: null,
-        metadata: null,
+        council: null,
+        label_to_member: null,
+        aggregate_rankings: null,
         loading: {
           stage1: false,
           stage2: false,
@@ -106,6 +108,7 @@ function App() {
               const messages = [...prev.messages];
               const lastMsg = messages[messages.length - 1];
               lastMsg.stage1 = event.data;
+              lastMsg.council = event.metadata?.council ?? null;
               lastMsg.loading.stage1 = false;
               return { ...prev, messages };
             });
@@ -125,7 +128,8 @@ function App() {
               const messages = [...prev.messages];
               const lastMsg = messages[messages.length - 1];
               lastMsg.stage2 = event.data;
-              lastMsg.metadata = event.metadata;
+              lastMsg.label_to_member = event.metadata?.label_to_member ?? null;
+              lastMsg.aggregate_rankings = event.metadata?.aggregate_rankings ?? null;
               lastMsg.loading.stage2 = false;
               return { ...prev, messages };
             });
@@ -163,6 +167,16 @@ function App() {
 
           case 'error':
             console.error('Stream error:', event.message);
+            setCurrentConversation((prev) => {
+              const messages = [...prev.messages];
+              const lastMsg = messages[messages.length - 1];
+              messages[messages.length - 1] = {
+                ...lastMsg,
+                loading: { stage1: false, stage2: false, stage3: false },
+                error: event.message || 'Unknown error',
+              };
+              return { ...prev, messages };
+            });
             setIsLoading(false);
             break;
 

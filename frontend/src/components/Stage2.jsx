@@ -1,25 +1,31 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { describeEntry, resolveMember } from '../council';
 import './Stage2.css';
 
-function deAnonymizeText(text, labelToModel) {
-  if (!labelToModel) return text;
-
-  let result = text;
-  // Replace each "Response X" with the actual model name
-  Object.entries(labelToModel).forEach(([label, model]) => {
-    const modelShortName = model.split('/')[1] || model;
-    result = result.replace(new RegExp(label, 'g'), `**${modelShortName}**`);
+// Replace "Response X" with the member label (bold). Needs label_to_member.
+function deAnonymizeText(text, labelToMember, council) {
+  if (!labelToMember) return text;
+  return text.replace(/Response ([A-Z])\b/g, (match, letter) => {
+    const member = resolveMember(council, labelToMember[letter]);
+    return member ? `**${member.label}**` : match;
   });
-  return result;
 }
 
-export default function Stage2({ rankings, labelToModel, aggregateRankings }) {
+export default function Stage2({ rankings, council, labelToMember, aggregateRankings }) {
   const [activeTab, setActiveTab] = useState(0);
 
   if (!rankings || rankings.length === 0) {
     return null;
   }
+
+  const items = rankings.map((r) => describeEntry(r, council));
+  const index = Math.min(activeTab, items.length - 1);
+  const active = items[index];
+  const parsed = rankings[index].parsed_ranking;
+
+  const letterLabel = (letter) =>
+    resolveMember(council, labelToMember?.[letter])?.label || letter;
 
   return (
     <div className="stage stage2">
@@ -32,38 +38,36 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings }) {
       </p>
 
       <div className="tabs">
-        {rankings.map((rank, index) => (
+        {items.map((item, i) => (
           <button
-            key={index}
-            className={`tab ${activeTab === index ? 'active' : ''}`}
-            onClick={() => setActiveTab(index)}
+            key={i}
+            className={`tab ${activeTab === i ? 'active' : ''}`}
+            onClick={() => setActiveTab(i)}
           >
-            {rank.model.split('/')[1] || rank.model}
+            {item.label}
+            {item.error ? ' (error)' : ''}
           </button>
         ))}
       </div>
 
       <div className="tab-content">
-        <div className="ranking-model">
-          {rankings[activeTab].model}
-        </div>
-        <div className="ranking-content markdown-content">
-          <ReactMarkdown>
-            {deAnonymizeText(rankings[activeTab].ranking, labelToModel)}
-          </ReactMarkdown>
-        </div>
+        <div className="ranking-model">{active.model}</div>
+        {active.error ? (
+          <div className="ranking-content">Error: {active.error}</div>
+        ) : (
+          <div className="ranking-content markdown-content">
+            <ReactMarkdown>
+              {deAnonymizeText(active.content || '', labelToMember, council)}
+            </ReactMarkdown>
+          </div>
+        )}
 
-        {rankings[activeTab].parsed_ranking &&
-         rankings[activeTab].parsed_ranking.length > 0 && (
+        {parsed && parsed.length > 0 && (
           <div className="parsed-ranking">
             <strong>Extracted Ranking:</strong>
             <ol>
-              {rankings[activeTab].parsed_ranking.map((label, i) => (
-                <li key={i}>
-                  {labelToModel && labelToModel[label]
-                    ? labelToModel[label].split('/')[1] || labelToModel[label]
-                    : label}
-                </li>
+              {parsed.map((letter, i) => (
+                <li key={i}>{letterLabel(letter)}</li>
               ))}
             </ol>
           </div>
@@ -77,18 +81,16 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings }) {
             Combined results across all peer evaluations (lower score is better):
           </p>
           <div className="aggregate-list">
-            {aggregateRankings.map((agg, index) => (
-              <div key={index} className="aggregate-item">
-                <span className="rank-position">#{index + 1}</span>
+            {aggregateRankings.map((agg, i) => (
+              <div key={i} className="aggregate-item">
+                <span className="rank-position">#{i + 1}</span>
                 <span className="rank-model">
-                  {agg.model.split('/')[1] || agg.model}
+                  {resolveMember(council, agg.member_id)?.label || agg.member_id}
                 </span>
                 <span className="rank-score">
-                  Avg: {agg.average_rank.toFixed(2)}
+                  Avg: {agg.avg_position.toFixed(2)}
                 </span>
-                <span className="rank-count">
-                  ({agg.rankings_count} votes)
-                </span>
+                <span className="rank-count">({agg.votes} votes)</span>
               </div>
             ))}
           </div>

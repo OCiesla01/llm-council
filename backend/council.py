@@ -1,32 +1,59 @@
 """3-stage LLM Council orchestration."""
 
-from typing import List, Dict, Any, Tuple
-from .openrouter import query_models_parallel, query_model
-from .config import COUNCIL_MODELS, CHAIRMAN_MODEL
+from typing import List, Dict, Any, Tuple, Optional
+from .openrouter import query_models_parallel, query_model, query_model_with_error
+from .config import COUNCIL_MEMBERS, CHAIRMAN, TITLE_MODEL
+
+CHAIRMAN_MEMBER_ID = "chairman"
 
 
-async def stage1_collect_responses(user_query: str) -> List[Dict[str, Any]]:
+def _members_by_id(members: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Index members by their id."""
+    return {member["id"]: member for member in members}
+
+
+def _is_success(entry: Dict[str, Any]) -> bool:
+    """True if a stage entry holds an answer and no error."""
+    return entry.get("error") is None and entry.get("content") is not None
+
+
+async def stage1_collect_responses(
+    user_query: str,
+    members: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
     """
-    Stage 1: Collect individual responses from all council models.
+    Stage 1: Collect individual responses from all council members.
 
     Args:
         user_query: The user's question
+        members: Council members (defaults to COUNCIL_MEMBERS)
 
     Returns:
-        List of dicts with 'model' and 'response' keys
+        List aligned with `members` of dicts with 'member_id', 'content'
+        and 'error' keys (failures included, content None)
     """
+    if members is None:
+        members = COUNCIL_MEMBERS
+
     messages = [{"role": "user", "content": user_query}]
 
-    # Query all models in parallel
-    responses = await query_models_parallel(COUNCIL_MODELS, messages)
+    # Query all members in parallel (one independent call per member)
+    responses = await query_models_parallel([m["model"] for m in members], messages)
 
     # Format results
     stage1_results = []
-    for model, response in responses.items():
-        if response is not None:  # Only include successful responses
+    for member, (response, error) in zip(members, responses):
+        if response is not None:
             stage1_results.append({
-                "model": model,
-                "response": response.get('content', '')
+                "member_id": member["id"],
+                "content": response.get('content') or '',
+                "error": None
+            })
+        else:
+            stage1_results.append({
+                "member_id": member["id"],
+                "content": None,
+                "error": error or "Request failed"
             })
 
     return stage1_results
@@ -34,31 +61,41 @@ async def stage1_collect_responses(user_query: str) -> List[Dict[str, Any]]:
 
 async def stage2_collect_rankings(
     user_query: str,
-    stage1_results: List[Dict[str, Any]]
+    stage1_results: List[Dict[str, Any]],
+    members: Optional[List[Dict[str, Any]]] = None
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """
-    Stage 2: Each model ranks the anonymized responses.
+    Stage 2: Each member that answered in Stage 1 ranks the anonymized responses.
 
     Args:
         user_query: The original user query
-        stage1_results: Results from Stage 1
+        stage1_results: Results from Stage 1 (in council order)
+        members: Council members (defaults to COUNCIL_MEMBERS)
 
     Returns:
-        Tuple of (rankings list, label_to_model mapping)
+        Tuple of (rankings list, label_to_member mapping like {"A": "m2"})
     """
-    # Create anonymized labels for responses (Response A, Response B, etc.)
-    labels = [chr(65 + i) for i in range(len(stage1_results))]  # A, B, C, ...
+    if members is None:
+        members = COUNCIL_MEMBERS
+    by_id = _members_by_id(members)
 
-    # Create mapping from label to model name
-    label_to_model = {
-        f"Response {label}": result['model']
-        for label, result in zip(labels, stage1_results)
+    # Only successful Stage 1 answers get labels, in council order
+    successful = [r for r in stage1_results if _is_success(r)]
+    if not successful:
+        return [], {}
+
+    labels = [chr(65 + i) for i in range(len(successful))]  # A, B, C, ...
+
+    # Create mapping from label to member id
+    label_to_member = {
+        label: result['member_id']
+        for label, result in zip(labels, successful)
     }
 
     # Build the ranking prompt
     responses_text = "\n\n".join([
-        f"Response {label}:\n{result['response']}"
-        for label, result in zip(labels, stage1_results)
+        f"Response {label}:\n{result['content']}"
+        for label, result in zip(labels, successful)
     ])
 
     ranking_prompt = f"""You are evaluating different responses to the following question:
@@ -94,49 +131,71 @@ Now provide your evaluation and ranking:"""
 
     messages = [{"role": "user", "content": ranking_prompt}]
 
-    # Get rankings from all council models in parallel
-    responses = await query_models_parallel(COUNCIL_MODELS, messages)
+    # Only members that answered Stage 1 rank, in council order
+    rankers = [by_id[r['member_id']] for r in successful]
+    responses = await query_models_parallel([m["model"] for m in rankers], messages)
 
     # Format results
     stage2_results = []
-    for model, response in responses.items():
+    for member, (response, error) in zip(rankers, responses):
         if response is not None:
-            full_text = response.get('content', '')
-            parsed = parse_ranking_from_text(full_text)
+            full_text = response.get('content') or ''
             stage2_results.append({
-                "model": model,
-                "ranking": full_text,
-                "parsed_ranking": parsed
+                "member_id": member["id"],
+                "content": full_text,
+                "parsed_ranking": parse_ranking_from_text(full_text),
+                "error": None
+            })
+        else:
+            stage2_results.append({
+                "member_id": member["id"],
+                "content": None,
+                "parsed_ranking": [],
+                "error": error or "Request failed"
             })
 
-    return stage2_results, label_to_model
+    return stage2_results, label_to_member
 
 
 async def stage3_synthesize_final(
     user_query: str,
     stage1_results: List[Dict[str, Any]],
-    stage2_results: List[Dict[str, Any]]
+    stage2_results: List[Dict[str, Any]],
+    members: Optional[List[Dict[str, Any]]] = None,
+    chairman: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Stage 3: Chairman synthesizes final response.
 
     Args:
         user_query: The original user query
-        stage1_results: Individual model responses from Stage 1
+        stage1_results: Individual member responses from Stage 1
         stage2_results: Rankings from Stage 2
+        members: Council members (defaults to COUNCIL_MEMBERS)
+        chairman: Chairman config (defaults to CHAIRMAN)
 
     Returns:
-        Dict with 'model' and 'response' keys
+        Dict with 'member_id' ("chairman"), 'content' and 'error' keys
     """
-    # Build comprehensive context for chairman
+    if members is None:
+        members = COUNCIL_MEMBERS
+    if chairman is None:
+        chairman = CHAIRMAN
+    by_id = _members_by_id(members)
+
+    def label_of(member_id: str) -> str:
+        member = by_id.get(member_id)
+        return member["label"] if member else member_id
+
+    # Build comprehensive context for chairman (successful entries only)
     stage1_text = "\n\n".join([
-        f"Model: {result['model']}\nResponse: {result['response']}"
-        for result in stage1_results
+        f"Model: {label_of(result['member_id'])}\nResponse: {result['content']}"
+        for result in stage1_results if _is_success(result)
     ])
 
     stage2_text = "\n\n".join([
-        f"Model: {result['model']}\nRanking: {result['ranking']}"
-        for result in stage2_results
+        f"Model: {label_of(result['member_id'])}\nRanking: {result['content']}"
+        for result in stage2_results if _is_success(result)
     ])
 
     chairman_prompt = f"""You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
@@ -159,18 +218,20 @@ Provide a clear, well-reasoned final answer that represents the council's collec
     messages = [{"role": "user", "content": chairman_prompt}]
 
     # Query the chairman model
-    response = await query_model(CHAIRMAN_MODEL, messages)
+    response, error = await query_model_with_error(chairman["model"], messages)
 
     if response is None:
-        # Fallback if chairman fails
+        # Chairman failure goes into the error field, not the content
         return {
-            "model": CHAIRMAN_MODEL,
-            "response": "Error: Unable to generate final synthesis."
+            "member_id": CHAIRMAN_MEMBER_ID,
+            "content": None,
+            "error": error or "Unable to generate final synthesis"
         }
 
     return {
-        "model": CHAIRMAN_MODEL,
-        "response": response.get('content', '')
+        "member_id": CHAIRMAN_MEMBER_ID,
+        "content": response.get('content') or '',
+        "error": None
     }
 
 
@@ -182,9 +243,22 @@ def parse_ranking_from_text(ranking_text: str) -> List[str]:
         ranking_text: The full text response from the model
 
     Returns:
-        List of response labels in ranked order
+        List of bare response labels in ranked order (e.g. ["C", "A", "B"]),
+        each label at most once
     """
     import re
+
+    if not ranking_text:
+        return []
+
+    def letters(matches: List[str]) -> List[str]:
+        # Keep the first occurrence of each label only
+        result = []
+        for m in matches:
+            letter = re.search(r'Response ([A-Z])\b', m).group(1)
+            if letter not in result:
+                result.append(letter)
+        return result
 
     # Look for "FINAL RANKING:" section
     if "FINAL RANKING:" in ranking_text:
@@ -194,63 +268,58 @@ def parse_ranking_from_text(ranking_text: str) -> List[str]:
             ranking_section = parts[1]
             # Try to extract numbered list format (e.g., "1. Response A")
             # This pattern looks for: number, period, optional space, "Response X"
-            numbered_matches = re.findall(r'\d+\.\s*Response [A-Z]', ranking_section)
+            numbered_matches = re.findall(r'\d+\.\s*Response [A-Z]\b', ranking_section)
             if numbered_matches:
-                # Extract just the "Response X" part
-                return [re.search(r'Response [A-Z]', m).group() for m in numbered_matches]
+                return letters(numbered_matches)
 
             # Fallback: Extract all "Response X" patterns in order
-            matches = re.findall(r'Response [A-Z]', ranking_section)
-            return matches
+            matches = re.findall(r'Response [A-Z]\b', ranking_section)
+            return letters(matches)
 
     # Fallback: try to find any "Response X" patterns in order
-    matches = re.findall(r'Response [A-Z]', ranking_text)
-    return matches
+    matches = re.findall(r'Response [A-Z]\b', ranking_text)
+    return letters(matches)
 
 
 def calculate_aggregate_rankings(
     stage2_results: List[Dict[str, Any]],
-    label_to_model: Dict[str, str]
+    label_to_member: Dict[str, str]
 ) -> List[Dict[str, Any]]:
     """
-    Calculate aggregate rankings across all models.
+    Calculate aggregate rankings across all rankers.
 
     Args:
-        stage2_results: Rankings from each model
-        label_to_model: Mapping from anonymous labels to model names
+        stage2_results: Rankings from each member (with 'parsed_ranking')
+        label_to_member: Mapping from anonymous labels to member ids
 
     Returns:
-        List of dicts with model name and average rank, sorted best to worst
+        List of dicts with member_id, avg_position and votes, sorted best to worst
     """
     from collections import defaultdict
 
-    # Track positions for each model
-    model_positions = defaultdict(list)
+    # Track positions for each member
+    member_positions = defaultdict(list)
 
     for ranking in stage2_results:
-        ranking_text = ranking['ranking']
-
-        # Parse the ranking from the structured format
-        parsed_ranking = parse_ranking_from_text(ranking_text)
+        parsed_ranking = ranking.get('parsed_ranking') or []
 
         for position, label in enumerate(parsed_ranking, start=1):
-            if label in label_to_model:
-                model_name = label_to_model[label]
-                model_positions[model_name].append(position)
+            if label in label_to_member:
+                member_positions[label_to_member[label]].append(position)
 
-    # Calculate average position for each model
+    # Calculate average position for each member
     aggregate = []
-    for model, positions in model_positions.items():
+    for member_id, positions in member_positions.items():
         if positions:
-            avg_rank = sum(positions) / len(positions)
+            avg_position = sum(positions) / len(positions)
             aggregate.append({
-                "model": model,
-                "average_rank": round(avg_rank, 2),
-                "rankings_count": len(positions)
+                "member_id": member_id,
+                "avg_position": round(avg_position, 2),
+                "votes": len(positions)
             })
 
-    # Sort by average rank (lower is better)
-    aggregate.sort(key=lambda x: x['average_rank'])
+    # Sort by average position (lower is better)
+    aggregate.sort(key=lambda x: x['avg_position'])
 
     return aggregate
 
@@ -274,14 +343,14 @@ Title:"""
 
     messages = [{"role": "user", "content": title_prompt}]
 
-    # Use deepseek-v4.1-flash for title generation (fast and cheap)
-    response = await query_model("deepseek/deepseek-v4.1-flash-1017", messages, timeout=30.0)
+    # Use a fast and cheap model for title generation
+    response = await query_model(TITLE_MODEL, messages, timeout=30.0)
 
     if response is None:
         # Fallback to a generic title
         return "New Conversation"
 
-    title = response.get('content', 'New Conversation').strip()
+    title = (response.get('content') or 'New Conversation').strip()
 
     # Clean up the title - remove quotes, limit length
     title = title.strip('"\'')
@@ -291,45 +360,3 @@ Title:"""
         title = title[:47] + "..."
 
     return title
-
-
-async def run_full_council(user_query: str) -> Tuple[List, List, Dict, Dict]:
-    """
-    Run the complete 3-stage council process.
-
-    Args:
-        user_query: The user's question
-
-    Returns:
-        Tuple of (stage1_results, stage2_results, stage3_result, metadata)
-    """
-    # Stage 1: Collect individual responses
-    stage1_results = await stage1_collect_responses(user_query)
-
-    # If no models responded successfully, return error
-    if not stage1_results:
-        return [], [], {
-            "model": "error",
-            "response": "All models failed to respond. Please try again."
-        }, {}
-
-    # Stage 2: Collect rankings
-    stage2_results, label_to_model = await stage2_collect_rankings(user_query, stage1_results)
-
-    # Calculate aggregate rankings
-    aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
-
-    # Stage 3: Synthesize final answer
-    stage3_result = await stage3_synthesize_final(
-        user_query,
-        stage1_results,
-        stage2_results
-    )
-
-    # Prepare metadata
-    metadata = {
-        "label_to_model": label_to_model,
-        "aggregate_rankings": aggregate_rankings
-    }
-
-    return stage1_results, stage2_results, stage3_result, metadata

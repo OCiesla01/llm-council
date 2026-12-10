@@ -79,7 +79,7 @@ export default function ChatInterface({
                       <span>Running Stage 1: Collecting individual responses...</span>
                     </div>
                   )}
-                  {msg.stage1 && <Stage1 responses={msg.stage1} />}
+                  {msg.stage1 && <Stage1 responses={msg.stage1} council={msg.council} />}
 
                   {/* Stage 2 */}
                   {msg.loading?.stage2 && (
@@ -91,8 +91,9 @@ export default function ChatInterface({
                   {msg.stage2 && (
                     <Stage2
                       rankings={msg.stage2}
-                      labelToModel={msg.metadata?.label_to_model}
-                      aggregateRankings={msg.metadata?.aggregate_rankings}
+                      council={msg.council}
+                      labelToMember={msg.label_to_member}
+                      aggregateRankings={msg.aggregate_rankings}
                     />
                   )}
 
@@ -103,7 +104,12 @@ export default function ChatInterface({
                       <span>Running Stage 3: Final synthesis...</span>
                     </div>
                   )}
-                  {msg.stage3 && <Stage3 finalResponse={msg.stage3} />}
+                  {msg.error && (
+                    <div className="stage-error" style={{ color: 'var(--error, #c0392b)', padding: '8px 0' }}>
+                      Error: {msg.error}
+                    </div>
+                  )}
+                  {msg.stage3 && <Stage3 finalResponse={msg.stage3} council={msg.council} />}
                 </div>
               )}
             </div>

@@ -131,16 +131,22 @@ def add_assistant_message(
     conversation_id: str,
     stage1: List[Dict[str, Any]],
     stage2: List[Dict[str, Any]],
-    stage3: Dict[str, Any]
+    stage3: Dict[str, Any],
+    council: Dict[str, Any],
+    label_to_member: Dict[str, str],
+    aggregate_rankings: List[Dict[str, Any]]
 ):
     """
     Add an assistant message with all 3 stages to a conversation.
 
     Args:
         conversation_id: Conversation identifier
-        stage1: List of individual model responses
-        stage2: List of model rankings
+        stage1: List of individual member responses
+        stage2: List of member rankings
         stage3: Final synthesized response
+        council: Snapshot of the council used: {"members": [...], "chairman": {...}}
+        label_to_member: Mapping from anonymous labels to member ids
+        aggregate_rankings: Average positions per member
     """
     conversation = get_conversation(conversation_id)
     if conversation is None:
@@ -148,9 +154,12 @@ def add_assistant_message(
 
     conversation["messages"].append({
         "role": "assistant",
+        "council": council,
         "stage1": stage1,
         "stage2": stage2,
-        "stage3": stage3
+        "stage3": stage3,
+        "label_to_member": label_to_member,
+        "aggregate_rankings": aggregate_rankings
     })
 
     save_conversation(conversation)
