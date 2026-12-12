@@ -11,6 +11,9 @@ export default function TopBar({
   theme, // effective: 'light' | 'dark'
   onToggleTheme,
   onOpenSettings,
+  onToggleNav,
+  navOpen = false,
+  notice = null, // short message (e.g. a failed save), cleared by App
 }) {
   const rate = exchange?.rate ?? null;
   const fallback = currency === 'PLN' && rate === null;
@@ -27,6 +30,16 @@ export default function TopBar({
   return (
     <header className="topbar">
       <div className="topbar-group">
+        <button
+          type="button"
+          className="topbar-btn nav-toggle"
+          onClick={onToggleNav}
+          aria-label="Conversations"
+          aria-expanded={navOpen}
+          aria-controls="sidebar"
+        >
+          ☰
+        </button>
         <div className="currency-toggle" role="group" aria-label="Display currency">
           {['USD', 'PLN'].map((c) => (
             <button
@@ -65,6 +78,9 @@ export default function TopBar({
       </div>
 
       <div className="topbar-group">
+        <span className="topbar-note is-warn" role="status">
+          {notice}
+        </span>
         <button
           type="button"
           className="topbar-btn"

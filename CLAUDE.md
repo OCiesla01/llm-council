@@ -197,8 +197,24 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `components/Stage1.jsx`: shows the persona name next to the model label and a collapsed "Persona" block with the prompt.
 - Theme: CSS variables in `index.css` (`:root` light, `[data-theme='dark']` dark); `settings.theme` null follows the system. `localStorage` `council.theme` mirrors the value so the script in `index.html` sets `data-theme` before first paint.
 - Currency comes from settings. The old localStorage `council.currency` is migrated once on load, then removed.
-- New conversation reuses an existing empty conversation instead of creating another.
 - App icon: `frontend/public/llm-council-icon.png` (`rel=icon` in `index.html`); title "LLM Council".
+
+**UI polish (stage 7)**
+- Narrow window: below 760px (`NARROW_QUERY` `(max-width: 759px)` in `App.jsx`) the sidebar is a drawer opened with ☰; the drawer closes when the window gets wide. Layout heights use `100dvh`.
+- `useDialogFocus.js`: Escape closes the innermost open dialog, Tab is trapped inside it, focus returns to the opener (or a fallback when the opener is gone). A dialog stack; `isDialogOpen()` tells the shortcuts to stay quiet. `useMediaQuery()` lives here too.
+- `useConfirm.jsx` + `components/ConfirmDialog.jsx`: in-app confirm dialog; replaces `window.confirm`.
+- `components/TabBar.jsx` + `useTabIds.js`: `tablist`/`tab`/`tabpanel` roles with arrow-key movement, used by the stage tabs and the Settings tabs.
+- Contrast: `--text-dim` / `--text-faint` for secondary text, `--accent-text` for blue text, `--accent-solid` / `--accent-solid-hover` for fills with white text, `--focus-outline` for the visible focus ring (light and dark).
+- `loadStatus.js` (`ModelsStatusContext`) + `components/LoadError.jsx`: load errors show a Retry button.
+- A failed theme or currency save reverts the optimistic value and shows a TopBar notice (`showNotice`).
+- The input is editable once the answer is done; Send waits for the stream end, so typing works while the title loads.
+- Jump to latest: a centered pill in `ChatInterface.jsx`, shown when more than `JUMP_THRESHOLD` (120 px) above the bottom; updated on scroll and by a ResizeObserver; always visible when away from the bottom.
+- Tab tooltips show the cost per member (`costs.js`).
+- IME guards: Enter does not send while `isComposing` or keyCode 229.
+- `components/Markdown.jsx`: code blocks get a copy button (`code-copy`, shows Copied / Copy failed).
+- Sidebar (`conversationGroups.js`): search, and date groups (Today, Yesterday, Earlier this week, Older). Naive `created_at` (no Z or offset) is parsed as UTC.
+- Shortcuts (`shortcuts.js`, handled in `App.jsx`): Ctrl+Shift+O new conversation, Ctrl+K focus the input, Esc stops the running answer (focus in the chat, no dialog open). Ctrl+Shift+O may be reserved by some browsers.
+- Draft conversation: "New conversation" opens a local draft (`DRAFT_CONV`, `draftOpen`); nothing is saved until the first send. The conversation is created on the first send; Stop during the create aborts it. A 400 or 422 on the first send deletes the new conversation and restores the draft text.
 
 **Styling (`*.css`)**
 - Light and dark themes via CSS variables in `index.css` (see Council UI)

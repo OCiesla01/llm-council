@@ -18,18 +18,22 @@
   --border-info: #d0e7ff;
   --text: #333333;
   --text-muted: #666666;
-  --text-dim: #888888;
-  --text-faint: #999999;
+  --text-dim: #6b6b6b;
+  --text-faint: #6b6b6b;
   --accent: #4a90e2;
   --accent-hover: #357abd;
-  --accent-strong: #2a7ae2;
+  --accent-solid: #2b6cc4;
+  --accent-solid-hover: #1f5aa8;
+  --accent-text: #1b5fb0;
   --on-accent: #ffffff;
   --focus-ring: rgba(74, 144, 226, 0.1);
+  --focus-outline: #1d5fc4;
+  --on-danger: #ffffff;
   --success-bg: #f0fff0;
   --success-border: #c8e6c8;
-  --success: #2d8a2d;
+  --success: #1f7a1f;
   --danger: #c0392b;
-  --warn: #a15c00;
+  --warn: #8f5200;
   --writing: #f5a623;
   --disabled: #cccccc;
   --dot-idle: #aaaaaa;
@@ -55,17 +59,21 @@
   --border-info: #2f4560;
   --text: #e3e5e8;
   --text-muted: #aab0b8;
-  --text-dim: #8c929b;
-  --text-faint: #767c85;
+  --text-dim: #a0a6af;
+  --text-faint: #a0a6af;
   --accent: #5a9fee;
   --accent-hover: #7ab3f2;
-  --accent-strong: #7ab3f2;
+  --accent-solid: var(--accent);
+  --accent-solid-hover: var(--accent-hover);
+  --accent-text: #7ab3f2;
   --on-accent: #0f1620;
   --focus-ring: rgba(90, 159, 238, 0.25);
+  --focus-outline: #8cc0ff;
+  --on-danger: #1a0d0b;
   --success-bg: #17261a;
   --success-border: #2e5133;
   --success: #62c26c;
-  --danger: #ef6a5b;
+  --danger: #f47f70;
   --warn: #e0a040;
   --writing: #f5a623;
   --disabled: #3d4148;
@@ -95,12 +103,27 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
+  min-height: 100dvh;
   background: var(--bg-page);
   color: var(--text);
 }
 
+/* Keyboard focus ring for every interactive element (not shown on mouse click). */
+:focus-visible {
+  outline: 2px solid var(--focus-outline);
+  outline-offset: 2px;
+}
+
+/* Inside clipped containers the ring is drawn inward. */
+.currency-toggle button:focus-visible,
+.segmented button:focus-visible,
+.model-row:focus-visible {
+  outline-offset: -2px;
+}
+
 #root {
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
   overflow: hidden;
 }
@@ -172,4 +195,60 @@ body {
   padding-left: 16px;
   border-left: 4px solid var(--border-strong);
   color: var(--text-muted);
+}
+
+/* Load failure: message + Retry */
+.load-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  color: var(--danger);
+  font-size: 14px;
+}
+
+.markdown-content a {
+  color: var(--accent-text);
+}
+
+/* Code blocks with a copy button (components/Markdown.jsx) */
+.code-block {
+  position: relative;
+  margin: 0 0 12px 0;
+}
+
+.markdown-content .code-block pre {
+  margin: 0;
+  padding-right: 64px;
+}
+
+.code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.code-block:hover .code-copy,
+.code-copy:focus-visible {
+  opacity: 1;
+}
+
+.code-copy:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.code-copy.is-done {
+  color: var(--success);
+  opacity: 1;
 }

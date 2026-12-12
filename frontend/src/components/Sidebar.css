@@ -5,6 +5,7 @@
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
 }
 
 .sidebar-header {
@@ -21,8 +22,8 @@
 .new-conversation-btn {
   width: 100%;
   padding: 10px;
-  background: var(--accent);
-  border: 1px solid var(--accent);
+  background: var(--accent-solid);
+  border: 1px solid var(--accent-solid);
   border-radius: 6px;
   color: var(--on-accent);
   cursor: pointer;
@@ -32,8 +33,8 @@
 }
 
 .new-conversation-btn:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--accent-solid-hover);
+  border-color: var(--accent-solid-hover);
 }
 
 .conversation-list {
@@ -86,6 +87,19 @@
 .conversation-text {
   flex: 1;
   min-width: 0;
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.conversation-title,
+.conversation-meta {
+  display: block;
 }
 
 .conversation-delete {
@@ -116,4 +130,73 @@
 .conversation-delete:disabled {
   cursor: not-allowed;
   opacity: 0.3;
+}
+
+.sidebar-overlay {
+  display: none;
+}
+
+/* Narrow window: the sidebar becomes an off-canvas drawer (toggle in the top bar). */
+@media (max-width: 759px) {
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 40;
+    width: min(280px, calc(100vw - 48px));
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 0.2s, visibility 0s linear 0.2s;
+    box-shadow: var(--shadow);
+  }
+
+  .sidebar.is-open {
+    transform: none;
+    visibility: visible;
+    transition: transform 0.2s;
+  }
+
+  .sidebar-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: var(--overlay);
+  }
+
+  .conversation-delete {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar {
+    transition: none;
+  }
+}
+
+.conversation-search {
+  width: 100%;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.conversation-search:focus {
+  border-color: var(--accent);
+}
+
+.conversation-group-label {
+  padding: 8px 12px 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
 }

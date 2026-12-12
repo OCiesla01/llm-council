@@ -1,13 +1,17 @@
 import { useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import Markdown from './Markdown';
 import { describeEntry, entryStatus, resolveMember } from '../council';
 import StatusDot from './StatusDot';
+import TabBar from './TabBar';
+import { useTabIds } from '../useTabIds';
 import CostBadge from './CostBadge';
-import { forMember, forStage } from '../costs';
+import { costTitle, forMember, forStage, useCurrency } from '../costs';
 import './Stage1.css';
 
 export default function Stage1({ responses, council, usage, showTitle = true }) {
   const [activeTab, setActiveTab] = useState(null); // selected member_id
+  const ids = useTabIds();
+  const { currency, rate } = useCurrency();
 
   if (!responses || responses.length === 0) {
     return null;
@@ -29,21 +33,24 @@ export default function Stage1({ responses, council, usage, showTitle = true }) 
         </h3>
       )}
 
-      <div className="tabs">
-        {items.map((item, i) => (
-          <button
-            key={responses[i].member_id ?? i}
-            className={`tab ${index === i ? 'active' : ''}`}
-            onClick={() => setActiveTab(responses[i].member_id ?? i)}
-          >
-            <StatusDot status={entryStatus(responses[i])} />
-            {item.label}
-            <CostBadge records={forMember(usage, 1, responses[i].member_id)} />
-          </button>
-        ))}
-      </div>
+      <TabBar
+        label="Stage 1 responses"
+        ids={ids}
+        activeIndex={index}
+        onSelect={(i) => setActiveTab(responses[i].member_id ?? i)}
+        tabs={items.map((item, i) => ({
+          key: responses[i].member_id ?? i,
+          title: costTitle(forMember(usage, 1, responses[i].member_id), currency, rate),
+          content: (
+            <>
+              <StatusDot status={entryStatus(responses[i])} />
+              {item.label}
+            </>
+          ),
+        }))}
+      />
 
-      <div className="tab-content">
+      <div className="tab-content" role="tabpanel" id={ids.panelId} aria-labelledby={ids.tabId(index)}>
         <div className="model-name">
           {active.model}
           {persona && <span className="persona-name"> - {persona.name}</span>}
@@ -56,7 +63,7 @@ export default function Stage1({ responses, council, usage, showTitle = true }) 
         )}
         {active.content && (
           <div className="response-text markdown-content">
-            <ReactMarkdown>{active.content}</ReactMarkdown>
+            <Markdown>{active.content}</Markdown>
           </div>
         )}
         {!active.content && !active.error && (

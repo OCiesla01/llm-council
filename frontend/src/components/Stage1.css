@@ -39,7 +39,7 @@
 
 .tab.active {
   background: var(--bg);
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent);
   border-bottom-color: var(--bg);
   font-weight: 600;
@@ -88,4 +88,21 @@
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+@media (max-width: 759px) {
+  .stage {
+    margin: 16px 0;
+    padding: 12px;
+  }
+
+  .tab {
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .tab-content {
+    padding: 8px;
+    overflow-x: auto;
+  }
 }

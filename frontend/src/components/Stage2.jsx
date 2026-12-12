@@ -1,9 +1,11 @@
 import { useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import Markdown from './Markdown';
 import { describeEntry, resolveMember, entryStatus } from '../council';
 import StatusDot from './StatusDot';
+import TabBar from './TabBar';
+import { useTabIds } from '../useTabIds';
 import CostBadge from './CostBadge';
-import { forMember, forStage } from '../costs';
+import { costTitle, forMember, forStage, useCurrency } from '../costs';
 import './Stage2.css';
 
 // Replace "Response X" with the member label (bold). Needs label_to_member.
@@ -25,6 +27,8 @@ export default function Stage2({
   showTitle = true,
 }) {
   const [activeTab, setActiveTab] = useState(null); // selected member_id
+  const ids = useTabIds();
+  const { currency, rate } = useCurrency();
 
   if (skipped) {
     return (
@@ -66,27 +70,30 @@ export default function Stage2({
         Below, model names are shown in <strong>bold</strong> for readability, but the original evaluation used anonymous labels.
       </p>
 
-      <div className="tabs">
-        {items.map((item, i) => (
-          <button
-            key={rankings[i].member_id ?? i}
-            className={`tab ${index === i ? 'active' : ''}`}
-            onClick={() => setActiveTab(rankings[i].member_id ?? i)}
-          >
-            <StatusDot status={entryStatus(rankings[i])} />
-            {item.label}
-            <CostBadge records={forMember(usage, 2, rankings[i].member_id)} />
-          </button>
-        ))}
-      </div>
+      <TabBar
+        label="Stage 2 evaluations"
+        ids={ids}
+        activeIndex={index}
+        onSelect={(i) => setActiveTab(rankings[i].member_id ?? i)}
+        tabs={items.map((item, i) => ({
+          key: rankings[i].member_id ?? i,
+          title: costTitle(forMember(usage, 2, rankings[i].member_id), currency, rate),
+          content: (
+            <>
+              <StatusDot status={entryStatus(rankings[i])} />
+              {item.label}
+            </>
+          ),
+        }))}
+      />
 
-      <div className="tab-content">
+      <div className="tab-content" role="tabpanel" id={ids.panelId} aria-labelledby={ids.tabId(index)}>
         <div className="ranking-model">{active.model}</div>
         {active.content && (
           <div className="ranking-content markdown-content">
-            <ReactMarkdown>
+            <Markdown>
               {deAnonymizeText(active.content, labelToMember, council)}
-            </ReactMarkdown>
+            </Markdown>
           </div>
         )}
         {!active.content && !active.error && (

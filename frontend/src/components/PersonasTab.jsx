@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api';
 import { firstLine, personaIdFromName } from '../councilState';
+import { useConfirm } from '../useConfirm';
 
 const MAX_PERSONAS = 30;
 const NAME_MAX = 40;
@@ -21,6 +22,7 @@ export default function PersonasTab({ settings, onSave, council }) {
   const [form, setForm] = useState(null); // {id|null, name, prompt}
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirm, confirmDialog] = useConfirm();
 
   const personas = settings.personas || [];
   const presets = settings.presets || [];
@@ -74,14 +76,18 @@ export default function PersonasTab({ settings, onSave, council }) {
   const remove = async (p) => {
     const usedIn = presets.filter((x) => (x.members || []).some((m) => m.persona_id === p.id));
     const inCouncil = !!council?.members?.some((m) => m.persona_id === p.id);
-    let message = `Delete persona "${p.name}"?`;
-    if (usedIn.length > 0) {
-      message += `\n\nUsed in: ${usedIn.map((x) => x.name).join(', ')}.`;
-    }
+    let message = `Persona "${p.name}" will be deleted.`;
     if (usedIn.length > 0 || inCouncil) {
-      message += `\nMembers using it${inCouncil ? ' (including the active council)' : ''} will have no persona.`;
+      message += ` Members using it${inCouncil ? ' (including the active council)' : ''} will have no persona.`;
     }
-    if (!window.confirm(message)) return;
+    const ok = await confirm({
+      title: 'Delete persona?',
+      message,
+      items: usedIn.length > 0 ? usedIn.map((x) => `Used in preset: ${x.name}`) : null,
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     const patch = { personas: personas.filter((x) => x.id !== p.id) };
     if (usedIn.length > 0) {
       patch.presets = presets.map((x) =>
@@ -203,6 +209,7 @@ export default function PersonasTab({ settings, onSave, council }) {
         <div className="settings-hint">Limit of {MAX_PERSONAS} personas reached.</div>
       )}
       {error && <div className="bar-error">{error}</div>}
+      {confirmDialog}
     </div>
   );
 }

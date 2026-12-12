@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import ModelList from './ModelList';
 import PersonasTab from './PersonasTab';
+import { useConfirm } from '../useConfirm';
+import { useDialogFocus } from '../useDialogFocus';
+import { useTabIds } from '../useTabIds';
+import TabBar from './TabBar';
 import { api } from '../api';
 import { formatMonth, useCurrency } from '../costs';
+import { SHORTCUTS } from '../shortcuts';
 import { PROVIDER_ENV, councilBody, newId, shortName } from '../councilState';
 import './SettingsModal.css';
 
@@ -30,6 +35,7 @@ function CouncilTab({ settings, onSave, models, council, activePresetId, onLoadP
   const [newName, setNewName] = useState('');
   const [renaming, setRenaming] = useState(null); // {id, name}
   const [error, setError] = useState('');
+  const [confirm, confirmDialog] = useConfirm();
 
   const run = async (patch) => {
     setError('');
@@ -44,8 +50,14 @@ function CouncilTab({ settings, onSave, models, council, activePresetId, onLoadP
 
   const presets = settings.presets;
 
-  const remove = (p) => {
-    if (!window.confirm(`Delete preset "${p.name}"?`)) return;
+  const remove = async (p) => {
+    const ok = await confirm({
+      title: 'Delete preset?',
+      message: `Preset "${p.name}" will be deleted.`,
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     const rest = presets.filter((x) => x.id !== p.id);
     const patch = { presets: rest };
     if (settings.default_preset_id === p.id) patch.default_preset_id = rest[0]?.id ?? null;
@@ -124,8 +136,11 @@ function CouncilTab({ settings, onSave, models, council, activePresetId, onLoadP
                   autoFocus
                   onChange={(e) => setRenaming({ id: p.id, name: e.target.value })}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitRename();
-                    if (e.key === 'Escape') setRenaming(null);
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) commitRename();
+                    if (e.key === 'Escape') {
+                      e.stopPropagation(); // cancel the rename only, keep the modal open
+                      setRenaming(null);
+                    }
                   }}
                 />
               ) : (
@@ -163,7 +178,9 @@ function CouncilTab({ settings, onSave, models, council, activePresetId, onLoadP
           value={newName}
           maxLength={60}
           onChange={(e) => setNewName(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && createFromCurrent()}
+          onKeyDown={(e) =>
+            e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && createFromCurrent()
+          }
         />
         <button type="button" className="bar-btn primary" onClick={createFromCurrent}>
           Create
@@ -177,6 +194,7 @@ function CouncilTab({ settings, onSave, models, council, activePresetId, onLoadP
 
       <h3>Models</h3>
       <ModelList models={models} />
+      {confirmDialog}
     </div>
   );
 }
@@ -293,16 +311,14 @@ export default function SettingsModal({
   summary,
 }) {
   const [tab, setTab] = useState('Council');
+  const ids = useTabIds();
+  const tabIndex = TABS.indexOf(tab);
 
-  useEffect(() => {
-    const onKey = (e) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  const dialogRef = useDialogFocus(onClose);
 
   return (
     <div className="modal-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Settings">
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Settings" ref={dialogRef}>
         <div className="modal-header">
           <h2>Settings</h2>
           <MonthTotal summary={summary} />
@@ -310,21 +326,21 @@ export default function SettingsModal({
             Close
           </button>
         </div>
-        <div className="modal-tabs" role="tablist">
-          {TABS.map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={tab === t}
-              className={tab === t ? 'active' : ''}
-              onClick={() => setTab(t)}
-            >
-              {t}
-            </button>
-          ))}
-        </div>
-        <div className="modal-body">
+        <TabBar
+          label="Settings sections"
+          ids={ids}
+          listClass="modal-tabs"
+          tabClass=""
+          activeIndex={tabIndex}
+          onSelect={(i) => setTab(TABS[i])}
+          tabs={TABS.map((t) => ({ key: t, content: t }))}
+        />
+        <div
+          className="modal-body"
+          role="tabpanel"
+          id={ids.panelId}
+          aria-labelledby={ids.tabId(tabIndex)}
+        >
           {tab === 'Council' && (
             <CouncilTab
               settings={settings}
@@ -340,6 +356,19 @@ export default function SettingsModal({
             <KeysTab settings={settings} onSave={onSave} onKeyModeChanged={onKeyModeChanged} />
           )}
         </div>
+        <details className="modal-shortcuts">
+          <summary>Keyboard shortcuts</summary>
+          <dl>
+            {SHORTCUTS.map((s) => (
+              <div key={s.keys}>
+                <dt>
+                  <kbd>{s.keys}</kbd>
+                </dt>
+                <dd>{s.action}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
       </div>
     </div>
   );

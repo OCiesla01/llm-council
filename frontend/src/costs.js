@@ -86,6 +86,15 @@ export function describeSum(s) {
   return parts.join('\n');
 }
 
+/** Tooltip text for a per-member cost ("Cost: ~$0.0012 (1,234 in / 567 out tokens)"). */
+export function costTitle(records, currency = 'USD', rate = null) {
+  if (!records || records.length === 0) return undefined;
+  const s = sum(records);
+  const text = format(s, currency, rate);
+  if (!text) return undefined;
+  return `Cost: ${text} (${formatTokens(s.input_tokens)} in / ${formatTokens(s.output_tokens)} out tokens)`;
+}
+
 export function formatTokens(n) {
   return new Intl.NumberFormat('en-US').format(n || 0);
 }

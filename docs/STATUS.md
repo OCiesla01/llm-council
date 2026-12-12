@@ -1,7 +1,7 @@
 # Project status
 
 ## Current stage
-Stage 7 - UI polish
+All stages done (v1 complete)
 
 ## Stages (from docs/DESIGN.pl.md, "Plan wdrożenia")
 | # | Stage | Done when | Status |
@@ -13,14 +13,13 @@ Stage 7 - UI polish
 | 4 | Costs: usage reading, pricing.py, data/models.json, usage records, USD/PLN switch, NBP rate on start + refresh button, CostBadge, /api/usage/summary | Message total matches the provider dashboard within rounding (user checks) | done |
 | 5 | Council in UI: settings.json, /api/settings, /api/models, Settings modal, light/dark theme, CouncilBar, presets | Council and chairman change without touching code | done |
 | 6 | Personas: personas in settings, system prompt in stage 1, tab labels, persona names in the chairman prompt | Two members on the same model with different personas give clearly different answers (user checks) | done |
-| 7 | UI polish (added by the user, not in the spec): narrow-window layout with collapsible sidebar; keyboard and focus (visible focus, Esc closes popovers, focus trap/return); load errors with Retry; accessible stage tabs; contrast; in-app confirm dialog; revert failed theme/currency PUT; typing while the title is generated; jump to latest; less cost-badge clutter; dates in the sidebar; IME Enter guard; reuse empty conversation after a 400; copy button for code blocks; conversation search; keyboard shortcuts; date grouping in the sidebar | Everything in the list works in the browser in light and dark theme and in a narrow window (user checks) | todo |
+| 7 | UI polish (added by the user, not in the spec): narrow-window layout with collapsible sidebar; keyboard and focus (visible focus, Esc closes popovers, focus trap/return); load errors with Retry; accessible stage tabs; contrast; in-app confirm dialog; revert failed theme/currency PUT; typing while the title is generated; jump to latest; less cost-badge clutter; dates in the sidebar; IME Enter guard; reuse empty conversation after a 400; copy button for code blocks; conversation search; keyboard shortcuts; date grouping in the sidebar | Everything in the list works in the browser in light and dark theme and in a narrow window (user checks) | done |
 
 Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 
 ## Open decisions
 - Stage 3 follow-ups (still open):
   - Rare race on the `wait_for` timeout can store the messages in the order user1, user2, assistant1, assistant2.
-  - The input stays disabled until the title arrives (up to 30 s). (stage 7)
   - Stop does not stop billing for every provider (e.g. Google, per OpenRouter docs).
   - uvicorn: Stop detection relies on ASGI spec 2.3 (Starlette 0.50); re-test Stop after any uvicorn upgrade (spec 2.4 risk).
 - Z.ai usage in streaming is unverified (`include_usage` is off for zai); its cost and tokens are not confirmed.
@@ -28,8 +27,7 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 - The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
 - `npm audit` reports 18 vulnerabilities (1 critical) after npm install - fixing changes dependencies, needs user approval.
 - On Windows PowerShell use `npm.cmd` if script execution is disabled.
-- A failed theme or currency PUT keeps the optimistic value until reload. (stage 7)
-- An empty conversation whose send was rejected with 400 is not reused. (stage 7)
+- Ctrl+Shift+O may be reserved by some browsers.
 - A new run may overlap a previous run that is still saving if it does not close within `CLOSE_TIMEOUT` (single user, accepted).
 
 ## Decisions
@@ -41,6 +39,7 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 - Personas are in English; four starters (Skeptic, Engineer, Marketer, User advocate) are seeded once (`personas_seeded`), editable and deletable.
 - Deleting a persona that is used clears it in the presets and the active council (members keep no persona).
 - The message snapshot stores the persona name and prompt, so a saved answer shows how it was generated.
+- Conversations are created on the first send (no empty conversations saved). Changed in stage 7.
 - Stage 7 scope chosen by the user (all must/should/nice items). Not in stage 7: export, model statistics, retry of a failed member (spec out of scope / v2).
 - Token saving not done (possible later): reasoning effort per stage, history trimming, prompt caching (needs cached-token cost accounting first).
 - `KEY_MODE` env var is only the first-run default of `settings.key_mode`; `data/settings.json` is the source of truth (stage 5).
@@ -118,7 +117,7 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - Key mode snapshot per run (no mixed mode); conversation ids validated in one place (path traversal)
   - Global active council: CouncilBar (presets, member chips, chairman, save as preset), searchable model list with prices, unavailable members skipped, send guard
   - Settings modal: Council, Personas (placeholder), Keys; light/dark theme via CSS variables; currency in settings
-  - New conversation reuses an empty one; app icon and title
+  - New conversation reused an empty one (replaced in stage 7); app icon and title
   - 239 tests (mocks only); `npm run build` and `npm run lint` pass
   - Live check passed (user)
 - Token saving (between stages 5 and 6)
@@ -137,3 +136,17 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - Settings > Personas tab (add, edit, delete, restore starters); persona select in the council bar; persona name and collapsed prompt in Stage 1
   - 308 tests (mocks only); `npm run build` and `npm run lint` pass
   - Live check passed (user): same model with two personas gives clearly different answers
+- Stage 7: UI polish (added by the user)
+  - Narrow window (below 760px): sidebar becomes a drawer opened with the menu button; `100dvh` layout
+  - Dialogs: `useDialogFocus` (Escape, focus trap, focus return with fallback, dialog stack); in-app `ConfirmDialog` / `useConfirm` replaces `window.confirm`
+  - Visible focus ring; accessible tabs (`TabBar`: tablist/tab/tabpanel, arrow keys) for stage and settings tabs
+  - Contrast fixes: text and accent-button color variables, light and dark
+  - Load errors with Retry (`LoadError`, `loadStatus.js`); failed theme or currency save reverts with a notice
+  - Typing is possible once the answer is done, while the title loads (Send waits for the stream end)
+  - Jump to latest: centered pill, shown more than 120 px above the bottom
+  - Cost per member in tab tooltips; IME Enter guards
+  - Copy button on code blocks (`Markdown.jsx`)
+  - Sidebar search and date groups (Today, Yesterday, Earlier this week, Older)
+  - Keyboard shortcuts: Ctrl+Shift+O, Ctrl+K, Esc (only without open dialogs)
+  - Conversation saved only on the first message (draft until then; a rejected first send removes it)
+  - Live check passed (user): "reszta działa"

@@ -13,7 +13,7 @@
 }
 
 .cost-badge.is-unknown {
-  color: var(--warn, #a15c00);
+  color: var(--warn, #8f5200);
 }
 
 .message-cost {

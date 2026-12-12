@@ -32,9 +32,10 @@ export const api = {
   /**
    * Create a new conversation.
    */
-  async createConversation() {
+  async createConversation({ signal } = {}) {
     const response = await fetch(`${API_BASE}/api/conversations`, {
       method: 'POST',
+      signal,
       headers: {
         'Content-Type': 'application/json',
       },
@@ -163,7 +164,9 @@ export const api = {
       );
 
       if (!response.ok) {
-        throw new Error(await errorDetail(response, 'Failed to send message'));
+        const err = new Error(await errorDetail(response, 'Failed to send message'));
+        err.status = response.status;
+        throw err;
       }
 
       const reader = response.body.getReader();

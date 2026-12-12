@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import ModelList from './ModelList';
+import LoadError from './LoadError';
+import { useDialogFocus } from '../useDialogFocus';
 import {
   MIN_MEMBERS,
   WARN_MEMBERS,
@@ -11,6 +13,16 @@ import {
   shortName,
 } from '../councilState';
 import './CouncilBar.css';
+
+/** Floating panel: Escape closes, focus moves in and is trapped, then returns to the trigger. */
+function Popover({ className = '', label, onClose, children }) {
+  const ref = useDialogFocus(onClose);
+  return (
+    <div className={`popover ${className}`.trim()} role="dialog" aria-label={label} ref={ref}>
+      {children}
+    </div>
+  );
+}
 
 /** The bar above the input: preset, member chips, chairman chip, "+", "Save as preset". */
 export default function CouncilBar({
@@ -25,13 +37,25 @@ export default function CouncilBar({
   keyMode,
   personas,
   disabled,
+  loadFailed = false, // settings failed to load
+  onRetryLoad = null,
 }) {
   const [open, setOpen] = useState(null); // {type: 'member'|'chairman'|'add'|'save', uid?}
   const [saveName, setSaveName] = useState('');
   const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  if (!council) return <div className="council-bar">Loading council...</div>;
+  if (!council) {
+    return (
+      <div className="council-bar">
+        {loadFailed ? (
+          <LoadError message="Could not load the council settings." onRetry={onRetryLoad} />
+        ) : (
+          'Loading council...'
+        )}
+      </div>
+    );
+  }
 
   const activePreset = presets.find((p) => p.id === activePresetId) || null;
   const dirty = !activePreset || !sameComposition(council, activePreset);
@@ -168,7 +192,7 @@ export default function CouncilBar({
       )}
 
       {open?.type === 'add' && (
-        <div className="popover">
+        <Popover label="Add member" onClose={close}>
           <div className="popover-title">Add member</div>
           <ModelList
             models={models}
@@ -182,11 +206,11 @@ export default function CouncilBar({
               )
             }
           />
-        </div>
+        </Popover>
       )}
 
       {open?.type === 'chairman' && (
-        <div className="popover">
+        <Popover label="Chairman" onClose={close}>
           <div className="popover-title">Chairman (no persona)</div>
           <ModelList
             models={models}
@@ -194,11 +218,11 @@ export default function CouncilBar({
             selectedId={council.chairman?.model}
             onPick={(m) => pickModel(m, (pick) => onChange({ ...council, chairman: pick }))}
           />
-        </div>
+        </Popover>
       )}
 
       {openMember && (
-        <div className="popover">
+        <Popover label={`Member ${openMember.model}`} onClose={close}>
           <div className="popover-title">
             {openMember.model}
             <button
@@ -231,14 +255,15 @@ export default function CouncilBar({
           <div className="popover-sub">Change model</div>
           <ModelList
             models={models}
+            autoFocus
             selectedId={openMember.model}
             onPick={(m) => pickModel(m, (pick) => updateMember(openMember.uid, pick))}
           />
-        </div>
+        </Popover>
       )}
 
       {open?.type === 'save' && (
-        <div className="popover popover-save">
+        <Popover className="popover-save" label="Save council as preset" onClose={close}>
           <div className="popover-title">Save council as preset</div>
           <div className="save-row">
             <input
@@ -247,8 +272,8 @@ export default function CouncilBar({
               value={saveName}
               maxLength={60}
               onChange={(e) => setSaveName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleSave(null)}
-              autoFocus
+              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleSave(null)}
+              data-autofocus
             />
             <button type="button" className="bar-btn primary" disabled={saving} onClick={() => handleSave(null)}>
               Save new
@@ -260,7 +285,7 @@ export default function CouncilBar({
             </button>
           )}
           {saveError && <div className="bar-error">{saveError}</div>}
-        </div>
+        </Popover>
       )}
     </div>
   );

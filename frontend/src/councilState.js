@@ -120,10 +120,23 @@ export function availability(index, keyMode, modelId) {
   return { available: !!info.available, reason: info.reason || null };
 }
 
-/** Members to send plus the reason sending is blocked (or null). */
-export function checkCouncil(council, index, keyMode, modelsLoaded) {
-  if (!council) return { members: [], problem: 'Loading council...' };
-  if (!modelsLoaded) return { members: [], problem: 'Loading models...' };
+/**
+ * Members to send plus the reason sending is blocked (or null).
+ * `failed` = {council, models}: the load failed (not just pending).
+ */
+export function checkCouncil(council, index, keyMode, modelsLoaded, failed = {}) {
+  if (!council) {
+    return {
+      members: [],
+      problem: failed.council ? 'Could not load the council settings.' : 'Loading council...',
+    };
+  }
+  if (!modelsLoaded) {
+    return {
+      members: [],
+      problem: failed.models ? 'Could not load models.' : 'Loading models...',
+    };
+  }
   const members = council.members.filter((m) => availability(index, keyMode, m.model).available);
   if (members.length < MIN_MEMBERS) {
     const skipped = council.members.length - members.length;

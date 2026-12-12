@@ -30,7 +30,7 @@
 
 .aggregate-rankings h4 {
   margin: 0 0 12px 0;
-  color: var(--accent-strong);
+  color: var(--accent-text);
   font-size: 15px;
 }
 
@@ -51,7 +51,7 @@
 }
 
 .rank-position {
-  color: var(--accent-strong);
+  color: var(--accent-text);
   font-weight: 700;
   font-size: 16px;
   min-width: 35px;
@@ -97,7 +97,7 @@
 
 .stage2 .tab.active {
   background: var(--bg);
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent);
   border-bottom-color: var(--bg);
   font-weight: 600;
@@ -131,7 +131,7 @@
 }
 
 .parsed-ranking strong {
-  color: var(--accent-strong);
+  color: var(--accent-text);
   font-size: 13px;
 }
 
@@ -150,4 +150,16 @@
 .rank-count {
   color: var(--text-faint);
   font-size: 12px;
+}
+
+@media (max-width: 759px) {
+  .stage2 .tab {
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .stage2 .tab-content {
+    padding: 8px;
+    overflow-x: auto;
+  }
 }

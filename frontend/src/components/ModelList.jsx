@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { formatAmount } from '../costs';
 import { useCurrency } from '../costs';
 import { reasonText } from '../councilState';
+import { useModelsStatus } from '../loadStatus';
+import LoadError from './LoadError';
 import './ModelList.css';
 
 const LIMIT = 80;
@@ -17,8 +19,15 @@ function price(value, currency, rate) {
 export default function ModelList({ models, onPick, selectedId, autoFocus = false }) {
   const [query, setQuery] = useState('');
   const { currency, rate } = useCurrency();
+  const status = useModelsStatus();
 
-  if (!models) return <div className="model-list-empty">Loading models...</div>;
+  if (!models) {
+    return status.failed ? (
+      <LoadError message="Could not load models." onRetry={status.retry} />
+    ) : (
+      <div className="model-list-empty">Loading models...</div>
+    );
+  }
 
   const q = query.trim().toLowerCase();
   const filtered = models
@@ -34,7 +43,7 @@ export default function ModelList({ models, onPick, selectedId, autoFocus = fals
         placeholder="Search models or providers..."
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        autoFocus={autoFocus}
+        data-autofocus={autoFocus ? '' : undefined}
       />
       <div className="model-list-head">
         <span>Model</span>

@@ -1,4 +1,4 @@
-import ReactMarkdown from 'react-markdown';
+import Markdown from './Markdown';
 import { describeEntry, entryStatus } from '../council';
 import StatusDot from './StatusDot';
 import CostBadge from './CostBadge';
@@ -28,7 +28,7 @@ export default function Stage3({ finalResponse, council, usage }) {
         </div>
         {item.content && (
           <div className="final-text markdown-content">
-            <ReactMarkdown>{item.content}</ReactMarkdown>
+            <Markdown>{item.content}</Markdown>
           </div>
         )}
         {!item.content && !item.error && running && (

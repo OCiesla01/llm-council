@@ -56,7 +56,7 @@
 
 .chip-add {
   padding: 3px 10px;
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 700;
 }
 
@@ -85,13 +85,13 @@
 }
 
 .bar-btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
   color: var(--on-accent);
 }
 
 .bar-btn.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 
 .bar-btn.danger {
@@ -122,6 +122,8 @@
   left: 24px;
   right: 24px;
   max-width: 640px;
+  max-height: min(70vh, 520px);
+  overflow-y: auto;
   z-index: 21;
   display: flex;
   flex-direction: column;
@@ -185,4 +187,24 @@
 
 .council-bar + .input-form {
   border-top: 0;
+}
+
+@media (max-width: 759px) {
+  .council-bar {
+    padding: 8px 12px 0;
+  }
+
+  .popover {
+    left: 8px;
+    right: 8px;
+    max-width: calc(100vw - 16px);
+  }
+
+  .preset-select {
+    max-width: 100%;
+  }
+
+  .popover-field {
+    flex-wrap: wrap;
+  }
 }

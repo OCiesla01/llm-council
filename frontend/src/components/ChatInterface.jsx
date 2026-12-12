@@ -1,13 +1,16 @@
-import { useState, useEffect, useRef } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import Markdown from './Markdown';
 import Stage1 from './Stage1';
 import Stage2 from './Stage2';
 import Stage3 from './Stage3';
 import CostBadge from './CostBadge';
 import MessageCost from './MessageCost';
+import LoadError from './LoadError';
 import { entryStatus } from '../council';
 import { forStage, conversationUsage } from '../costs';
 import './ChatInterface.css';
+
+const JUMP_THRESHOLD = 120; // px from the bottom before the jump button shows
 
 const PHASE_TEXT = {
   stage1: 'Running Stage 1: Collecting individual responses...',
@@ -74,20 +77,92 @@ export default function ChatInterface({
   councilBar = null,
   blockReason = null, // why sending is blocked (council problem), or null
   sendError = null,
+  conversationLoading = false, // a conversation is selected but not loaded yet
+  conversationFailed = false, // loading the selected conversation failed
+  onRetryConversation = null,
 }) {
   const [input, setInput] = useState('');
+  const [showJump, setShowJump] = useState(false);
   const messagesEndRef = useRef(null);
   const containerRef = useRef(null);
+  const followRef = useRef(true); // true while the view sticks to the newest content
+  const lastKeyRef = useRef('');
 
-  // Follow the stream only while the user is near the bottom
-  useEffect(() => {
+  const conversationId = conversation?.id;
+  const messageCount = conversation?.messages.length ?? 0;
+
+  const jumpingRef = useRef(false); // a smooth jump is running: keep following meanwhile
+  const jumpTimerRef = useRef(null);
+  const hasConversation = Boolean(conversation);
+
+  // Distance from the bottom decides the jump button; only the user's scrolling
+  // changes the following flag (content growth alone never does).
+  const updateJump = useCallback((fromScroll) => {
     const el = containerRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 200;
-    if (nearBottom || !isLoading) {
-      messagesEndRef.current?.scrollIntoView({ behavior: isLoading ? 'auto' : 'smooth' });
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < JUMP_THRESHOLD;
+    if (fromScroll) {
+      if (jumpingRef.current) {
+        if (near) jumpingRef.current = false;
+      } else {
+        followRef.current = near;
+      }
     }
-  }, [conversation, isLoading]);
+    setShowJump(!near);
+  }, []);
+
+  const handleScroll = () => updateJump(true);
+
+  // Another conversation starts at the bottom: reset the jump button (state adjusted during render).
+  const [jumpConvId, setJumpConvId] = useState(conversationId);
+  if (jumpConvId !== conversationId) {
+    setJumpConvId(conversationId);
+    setShowJump(false);
+  }
+
+  // Follow the stream while sticking to the bottom; a new message or another
+  // conversation always scrolls down.
+  useEffect(() => {
+    const key = `${conversationId}:${messageCount}`;
+    const changed = key !== lastKeyRef.current;
+    lastKeyRef.current = key;
+    if (followRef.current || changed) {
+      followRef.current = true;
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
+    updateJump(false); // content may have grown without a scroll event
+  }, [conversation, conversationId, messageCount, updateJump]);
+
+  // Content or viewport size changes (wrapping, window resize) without a scroll event.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(() => updateJump(false));
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => ro.disconnect();
+  }, [hasConversation, conversationId, messageCount, updateJump]);
+
+  const jumpToLatest = () => {
+    const el = containerRef.current;
+    if (!el) return;
+    followRef.current = true;
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    jumpingRef.current = !reduce;
+    el.scrollTo({ top: el.scrollHeight, behavior: reduce ? 'auto' : 'smooth' });
+    clearTimeout(jumpTimerRef.current);
+    if (!reduce) jumpTimerRef.current = setTimeout(() => { jumpingRef.current = false; }, 1500);
+  };
+  useEffect(() => () => clearTimeout(jumpTimerRef.current), []);
+
+  // The council answer is complete (stage 3 finished) while the title may still be generated:
+  // typing is allowed then, only Send waits for the end of the stream.
+  const lastMessage = conversation?.messages[messageCount - 1];
+  const lastStage3 = lastMessage?.stage3 ? entryStatus(lastMessage.stage3) : null;
+  const answerDone =
+    lastMessage?.role === 'assistant' &&
+    (lastMessage.status !== 'streaming' || lastStage3 === 'done' || lastStage3 === 'error');
+  const typingDisabled = inputDisabled || (isLoading && !answerDone);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -102,7 +177,8 @@ export default function ChatInterface({
   };
 
   const handleKeyDown = (e) => {
-    // Submit on Enter (without Shift)
+    // Submit on Enter (without Shift); Enter that confirms an IME composition is not a send
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSubmit(e);
@@ -115,8 +191,16 @@ export default function ChatInterface({
     return (
       <div className="chat-interface">
         <div className="empty-state">
-          <h2>Welcome to LLM Council</h2>
-          <p>Create a new conversation to get started</p>
+          {conversationFailed ? (
+            <LoadError message="Could not load this conversation." onRetry={onRetryConversation} />
+          ) : conversationLoading ? (
+            <p>Loading conversation...</p>
+          ) : (
+            <>
+              <h2>Welcome to LLM Council</h2>
+              <p>Create a new conversation to get started</p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -135,7 +219,8 @@ export default function ChatInterface({
           )}
         </span>
       </div>
-      <div className="messages-container" ref={containerRef}>
+      <div className="messages-wrap">
+      <div className="messages-container" ref={containerRef} onScroll={handleScroll}>
         {conversation.messages.length === 0 ? (
           <div className="empty-state">
             <h2>Start a conversation</h2>
@@ -149,7 +234,7 @@ export default function ChatInterface({
                   <div className="message-label">You</div>
                   <div className="message-content">
                     <div className="markdown-content">
-                      <ReactMarkdown>{msg.content}</ReactMarkdown>
+                      <Markdown>{msg.content}</Markdown>
                     </div>
                   </div>
                 </div>
@@ -190,6 +275,22 @@ export default function ChatInterface({
 
         <div ref={messagesEndRef} />
       </div>
+      {showJump && (
+        <button
+          type="button"
+          className="jump-latest"
+          onClick={jumpToLatest}
+          aria-label="Jump to latest message"
+          title="Jump to latest"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+            strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M8 3v10M3.5 8.5L8 13l4.5-4.5" />
+          </svg>
+          <span className="jump-latest-text">Jump to latest</span>
+        </button>
+      )}
+      </div>
 
       {councilBar}
       {(blockReason || sendError) && (
@@ -199,12 +300,18 @@ export default function ChatInterface({
       )}
       <form className="input-form" onSubmit={handleSubmit}>
         <textarea
+          id="message-input"
           className="message-input"
-          placeholder="Ask your question... (Shift+Enter for new line, Enter to send)"
+          placeholder={
+            isLoading && answerDone
+              ? 'Answer is complete - you can type the next question while the title is generated...'
+              : 'Ask your question... (Shift+Enter for new line, Enter to send)'
+          }
+          aria-keyshortcuts="Control+K"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          disabled={isLoading || inputDisabled}
+          disabled={typingDisabled}
           rows={3}
         />
         {isLoading ? (
