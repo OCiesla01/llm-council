@@ -89,24 +89,34 @@ def default_label(model: str) -> str:
     return model.split("/")[-1]
 
 
-def make_member_labels(models: List[str]) -> List[str]:
+def make_member_labels(
+    models: List[str],
+    persona_names: Optional[List[Optional[str]]] = None
+) -> List[str]:
     """
     Build display labels for a list of models, keeping them unique.
 
-    The first occurrence of a label stays bare; later members that would get
-    the same label receive " #2", " #3", ... suffixes.
+    A member with a persona is labelled "<model> - <persona name>". The first
+    occurrence of a label stays bare; later members that would get the same
+    label receive " #2", " #3", ... suffixes (so the same model with two
+    different personas needs none).
 
     Args:
         models: Model identifiers in council order (duplicates allowed)
+        persona_names: Persona name per model (None = no persona)
 
     Returns:
         List of labels aligned with the input
     """
+    if persona_names is None:
+        persona_names = [None] * len(models)
     labels = []
     used = set()
     counts: Dict[str, int] = {}
-    for model in models:
+    for model, persona_name in zip(models, persona_names):
         base = default_label(model)
+        if persona_name:
+            base = f"{base} - {persona_name}"
         counts[base] = counts.get(base, 0) + 1
         label = base if counts[base] == 1 else f"{base} #{counts[base]}"
         # Guard against a suffixed label colliding with a real one
@@ -142,21 +152,32 @@ MIN_MEMBERS = 2
 
 def build_council(
     members: List[Dict[str, Any]],
-    chairman: Dict[str, Any]
+    chairman: Dict[str, Any],
+    personas: Optional[List[Dict[str, Any]]] = None
 ) -> Dict[str, Any]:
     """
     Council snapshot for one message from member and chairman specs.
+
+    The persona's name and system prompt are copied into the snapshot, so a
+    saved message shows how it was generated even after the persona changes.
 
     Args:
         members: Validated specs {provider, model, persona_id} in council order
             (duplicates allowed)
         chairman: Validated spec {provider, model}
+        personas: Current personas {id, name, system_prompt}; a persona_id
+            not found here is treated as no persona
 
     Returns:
-        {"members": [{id, provider, model, label, persona_id}],
-         "chairman": {provider, model, label}}; ids are m1..mN
+        {"members": [{id, provider, model, label, persona_id, persona}],
+         "chairman": {provider, model, label}}; ids are m1..mN and persona is
+        {name, system_prompt} or None
     """
-    labels = make_member_labels([m["model"] for m in members])
+    by_id = {p["id"]: p for p in personas or []}
+    found = [by_id.get(m.get("persona_id")) if m.get("persona_id") else None for m in members]
+    labels = make_member_labels(
+        [m["model"] for m in members], [p["name"] if p else None for p in found]
+    )
     return {
         "members": [
             {
@@ -164,9 +185,13 @@ def build_council(
                 "provider": m["provider"],
                 "model": m["model"],
                 "label": label,
-                "persona_id": m.get("persona_id"),
+                "persona_id": m["persona_id"] if persona else None,
+                "persona": (
+                    {"name": persona["name"], "system_prompt": persona["system_prompt"]}
+                    if persona else None
+                ),
             }
-            for i, (m, label) in enumerate(zip(members, labels), start=1)
+            for i, (m, label, persona) in enumerate(zip(members, labels, found), start=1)
         ],
         "chairman": {
             "provider": chairman["provider"],

@@ -42,6 +42,25 @@ def stage1_system_prompt(answer_length: Optional[str]) -> Optional[str]:
     return STAGE1_SYSTEM_PROMPTS[answer_length]
 
 
+def stage1_member_system(member: Dict[str, Any], answer_length: Optional[str]) -> Optional[str]:
+    """
+    System instruction of one member's Stage 1 call: the persona's prompt
+    (from the council snapshot), then the answer-length instruction; either
+    alone when the other is absent; None when neither.
+    """
+    persona = member.get("persona")
+    persona_prompt = persona.get("system_prompt") if isinstance(persona, dict) else None
+    length_prompt = stage1_system_prompt(answer_length)
+    parts = [part for part in (persona_prompt, length_prompt) if part]
+    return "\n\n".join(parts) if parts else None
+
+
+# Added to the chairman prompt when a council member has a persona
+CHAIRMAN_PERSONA_NOTE = (
+    "Some council members answered from an assigned perspective (shown after the model name)."
+)
+
+
 # Receives stream events (dicts with a "type" key); must not block
 Emit = Callable[[Dict[str, Any]], None]
 
@@ -149,7 +168,8 @@ async def query_members_parallel(
     stage: Optional[int] = None,
     emit: Optional[Emit] = None,
     key_mode: Optional[str] = None,
-    system: Optional[str] = None
+    system: Optional[str] = None,
+    systems: Optional[List[Optional[str]]] = None
 ) -> List[Tuple[Optional[str], Optional[str]]]:
     """
     Query multiple members in parallel.
@@ -159,14 +179,21 @@ async def query_members_parallel(
     coroutine is cancelled, every call is cancelled and awaited (so its
     connection is closed) before the cancellation propagates.
 
+    Args:
+        system: System instruction for every call (None = none)
+        systems: Per-member system instructions aligned with `members`;
+            overrides `system` when given
+
     Returns:
         List aligned with `members` of (content or None, error or None)
     """
+    if systems is None:
+        systems = [system] * len(members)
     tasks = [
         asyncio.create_task(query_member(
-            member, messages, stage=stage, emit=emit, key_mode=key_mode, system=system
+            member, messages, stage=stage, emit=emit, key_mode=key_mode, system=member_system
         ))
-        for member in members
+        for member, member_system in zip(members, systems)
     ]
     if not tasks:
         return []
@@ -269,7 +296,8 @@ async def stage1_collect_responses(
         emit: Receives member_* events with stage 1
         key_mode: Key mode of the run (None = current setting)
         answer_length: "off", "normal" or "tight" (None = default); selects
-            the system instruction (see stage1_system_prompt)
+            the length instruction, which follows each member's persona
+            prompt (see stage1_member_system)
 
     Returns:
         List aligned with `members` of dicts with 'member_id', 'content'
@@ -280,10 +308,11 @@ async def stage1_collect_responses(
 
     messages = list(history or []) + [{"role": "user", "content": user_query}]
 
-    # Query all members in parallel (one independent call per member)
+    # Query all members in parallel (one independent call per member, each
+    # with its own persona)
     responses = await query_members_parallel(
         members, messages, stage=1, emit=emit, key_mode=key_mode,
-        system=stage1_system_prompt(answer_length)
+        systems=[stage1_member_system(member, answer_length) for member in members]
     )
 
     # Format results
@@ -542,7 +571,12 @@ async def stage3_synthesize_final(
                 + ("\n\n" + stage2_text if stage2_text else "")
             )
 
-    chairman_prompt = f"""You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
+    # Labels carry persona names; the chairman itself has no persona
+    persona_note = (
+        "\n" + CHAIRMAN_PERSONA_NOTE if any(member.get("persona") for member in members) else ""
+    )
+
+    chairman_prompt = f"""You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.{persona_note}
 
 Original Question: {user_query}
 

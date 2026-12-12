@@ -83,6 +83,7 @@ def _new(client):
 # --- council in the request body ---
 
 def test_request_council_gets_ids_and_labels(client, fakes):
+    settings.update_settings({"personas": [{"id": "s1", "name": "Sceptic", "system_prompt": "Doubt."}]})
     conv = _new(client)
     body = {
         "content": "Q?",
@@ -100,9 +101,11 @@ def test_request_council_gets_ids_and_labels(client, fakes):
 
     expected = {
         "members": [
-            {"id": "m1", "provider": "p", "model": "p/a", "label": "a", "persona_id": None},
-            {"id": "m2", "provider": "p", "model": "p/a", "label": "a #2", "persona_id": "s1"},
-            {"id": "m3", "provider": "q", "model": "q/b", "label": "b", "persona_id": None},
+            {"id": "m1", "provider": "p", "model": "p/a", "label": "a", "persona_id": None, "persona": None},
+            # Same model, different persona: no suffix needed
+            {"id": "m2", "provider": "p", "model": "p/a", "label": "a - Sceptic", "persona_id": "s1",
+             "persona": {"name": "Sceptic", "system_prompt": "Doubt."}},
+            {"id": "m3", "provider": "q", "model": "q/b", "label": "b", "persona_id": None, "persona": None},
         ],
         "chairman": {"provider": "q", "model": "q/chair", "label": "chair"},
     }
@@ -123,7 +126,7 @@ def test_default_preset_used_when_council_absent(client, fakes):
     events = _events(client.post(f"/api/conversations/{conv}/message/stream", json={"content": "Q?"}))
     assert events[-1]["type"] == "complete"
     snapshot = storage.get_conversation(conv)["messages"][1]["council"]
-    assert snapshot == {"members": [{**m, "persona_id": None} for m in MEMBERS], "chairman": CHAIRMAN}
+    assert snapshot == {"members": [{**m, "persona_id": None, "persona": None} for m in MEMBERS], "chairman": CHAIRMAN}
 
     # A changed default preset is used by the next message
     settings.update_settings({"presets": [

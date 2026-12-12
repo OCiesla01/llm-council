@@ -38,7 +38,8 @@ class CouncilRun:
     that already arrived.
 
     The key mode and the answer length are read once at creation; every
-    call in the run uses them.
+    call in the run uses them. Personas come with the members (snapshot
+    from main.resolve_council), so persona edits mid-run do not apply.
     """
 
     def __init__(

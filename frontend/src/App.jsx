@@ -5,7 +5,7 @@ import { api } from './api';
 import TopBar from './components/TopBar';
 import CouncilBar from './components/CouncilBar';
 import SettingsModal from './components/SettingsModal';
-import { checkCouncil, councilBody, indexModels, newId, presetToCouncil } from './councilState';
+import { checkCouncil, councilBody, indexModels, newId, presetToCouncil, pruneCouncilPersonas } from './councilState';
 import { CurrencyContext } from './costs';
 import { applyEvent, newAssistantMessage } from './liveReducer';
 import './App.css';
@@ -80,7 +80,7 @@ function App() {
         if (stale) return;
         setSettings(s);
         const preset = s.presets.find((p) => p.id === s.default_preset_id) || s.presets[0] || null;
-        setCouncil(preset ? presetToCouncil(preset) : { members: [], chairman: null });
+        setCouncil(preset ? presetToCouncil(preset, s.personas) : { members: [], chairman: null });
         setActivePresetId(preset?.id ?? null);
 
         let legacy = null;
@@ -156,6 +156,7 @@ function App() {
 
   const saveSettings = useCallback(async (patch) => {
     const next = await putSettings(patch);
+    if (patch.personas) setCouncil((prev) => pruneCouncilPersonas(prev, next.personas));
     setActivePresetId((prev) => (prev && next.presets.some((p) => p.id === prev) ? prev : null));
     return next;
   }, [putSettings]);
@@ -192,7 +193,7 @@ function App() {
 
   const handleSelectPreset = (preset) => {
     setSendError(null);
-    setCouncil(presetToCouncil(preset));
+    setCouncil(presetToCouncil(preset, settings?.personas));
     setActivePresetId(preset.id);
   };
 

@@ -1,7 +1,7 @@
 # Project status
 
 ## Current stage
-Stage 6 - Personas
+Stage 7 - UI polish
 
 ## Stages (from docs/DESIGN.pl.md, "Plan wdrożenia")
 | # | Stage | Done when | Status |
@@ -12,14 +12,15 @@ Stage 6 - Personas
 | 3 | Token streaming: providers stream; member_delta/complete/error events; incremental rendering; Stop button | All stage-1 tabs write at once; Stop saves the partial result | done |
 | 4 | Costs: usage reading, pricing.py, data/models.json, usage records, USD/PLN switch, NBP rate on start + refresh button, CostBadge, /api/usage/summary | Message total matches the provider dashboard within rounding (user checks) | done |
 | 5 | Council in UI: settings.json, /api/settings, /api/models, Settings modal, light/dark theme, CouncilBar, presets | Council and chairman change without touching code | done |
-| 6 | Personas: personas in settings, system prompt in stage 1, tab labels, persona names in the chairman prompt | Two members on the same model with different personas give clearly different answers (user checks) | todo |
+| 6 | Personas: personas in settings, system prompt in stage 1, tab labels, persona names in the chairman prompt | Two members on the same model with different personas give clearly different answers (user checks) | done |
+| 7 | UI polish (added by the user, not in the spec): narrow-window layout with collapsible sidebar; keyboard and focus (visible focus, Esc closes popovers, focus trap/return); load errors with Retry; accessible stage tabs; contrast; in-app confirm dialog; revert failed theme/currency PUT; typing while the title is generated; jump to latest; less cost-badge clutter; dates in the sidebar; IME Enter guard; reuse empty conversation after a 400; copy button for code blocks; conversation search; keyboard shortcuts; date grouping in the sidebar | Everything in the list works in the browser in light and dark theme and in a narrow window (user checks) | todo |
 
 Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 
 ## Open decisions
 - Stage 3 follow-ups (still open):
   - Rare race on the `wait_for` timeout can store the messages in the order user1, user2, assistant1, assistant2.
-  - The input stays disabled until the title arrives (up to 30 s).
+  - The input stays disabled until the title arrives (up to 30 s). (stage 7)
   - Stop does not stop billing for every provider (e.g. Google, per OpenRouter docs).
   - uvicorn: Stop detection relies on ASGI spec 2.3 (Starlette 0.50); re-test Stop after any uvicorn upgrade (spec 2.4 risk).
 - Z.ai usage in streaming is unverified (`include_usage` is off for zai); its cost and tokens are not confirmed.
@@ -27,8 +28,8 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 - The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
 - `npm audit` reports 18 vulnerabilities (1 critical) after npm install - fixing changes dependencies, needs user approval.
 - On Windows PowerShell use `npm.cmd` if script execution is disabled.
-- A failed theme or currency PUT keeps the optimistic value until reload.
-- An empty conversation whose send was rejected with 400 is not reused.
+- A failed theme or currency PUT keeps the optimistic value until reload. (stage 7)
+- An empty conversation whose send was rejected with 400 is not reused. (stage 7)
 - A new run may overlap a previous run that is still saving if it does not close within `CLOSE_TIMEOUT` (single user, accepted).
 
 ## Decisions
@@ -37,6 +38,10 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 - `answer_length` default `normal` (`off` | `normal` | `tight`); Stage 1 only, read once per run.
 - Stage 2 evaluations are short (1-3 sentences); length and style are not rewarded; the FINAL RANKING format is unchanged.
 - Chairman sees the letter-to-model mapping and the aggregate ranking when Stage 2 ran (anonymous labels stay for rankers).
+- Personas are in English; four starters (Skeptic, Engineer, Marketer, User advocate) are seeded once (`personas_seeded`), editable and deletable.
+- Deleting a persona that is used clears it in the presets and the active council (members keep no persona).
+- The message snapshot stores the persona name and prompt, so a saved answer shows how it was generated.
+- Stage 7 scope chosen by the user (all must/should/nice items). Not in stage 7: export, model statistics, retry of a failed member (spec out of scope / v2).
 - Token saving not done (possible later): reasoning effort per stage, history trimming, prompt caching (needs cached-token cost accounting first).
 - `KEY_MODE` env var is only the first-run default of `settings.key_mode`; `data/settings.json` is the source of truth (stage 5).
 - Direct model ids and prices come from `data/models.json` (git-ignored; seeded from `backend/models.default.json`, which has ids and prices).
@@ -123,3 +128,12 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - Chairman sees `Response <letter> (<label>)` and the aggregate ranking; answers in the question's language
   - 265 tests (mocks only); `npm run build` and `npm run lint` pass
   - Live check passed (user)
+- Stage 6: personas
+  - Personas in `data/settings.json`: `{id, name, system_prompt}`, max 30, unique ids; validated in PUT (400)
+  - Four English starters seeded once at startup (`personas_seeded`); `GET /api/personas/defaults` for "Restore starters"
+  - Persona per member (`persona_id`); unknown persona in a stream body -> 400 before saving; deleting a used persona clears it in presets and the active council
+  - Stage 1 system = persona prompt + answer-length instruction; Stage 2 unchanged and anonymous; chairman sees persona names (note line)
+  - Labels `<model> - <Persona>` with ` #N` on the full label; snapshot member keeps persona name and prompt
+  - Settings > Personas tab (add, edit, delete, restore starters); persona select in the council bar; persona name and collapsed prompt in Stage 1
+  - 308 tests (mocks only); `npm run build` and `npm run lint` pass
+  - Live check passed (user): same model with two personas gives clearly different answers

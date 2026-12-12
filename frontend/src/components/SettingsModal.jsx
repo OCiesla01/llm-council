@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import ModelList from './ModelList';
+import PersonasTab from './PersonasTab';
 import { api } from '../api';
 import { formatMonth, useCurrency } from '../costs';
 import { PROVIDER_ENV, councilBody, newId, shortName } from '../councilState';
@@ -334,11 +335,7 @@ export default function SettingsModal({
               onLoadPreset={onLoadPreset}
             />
           )}
-          {tab === 'Personas' && (
-            <div className="settings-section">
-              <div className="settings-hint">Personas are coming in stage 6.</div>
-            </div>
-          )}
+          {tab === 'Personas' && <PersonasTab settings={settings} onSave={onSave} council={council} />}
           {tab === 'Keys' && (
             <KeysTab settings={settings} onSave={onSave} onKeyModeChanged={onKeyModeChanged} />
           )}

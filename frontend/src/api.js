@@ -86,6 +86,13 @@ export const api = {
     return response.json();
   },
 
+  /** Starter personas: {personas: [{id, name, system_prompt}]}. */
+  async getPersonaDefaults() {
+    const response = await fetch(`${API_BASE}/api/personas/defaults`);
+    if (!response.ok) throw new Error(await errorDetail(response, 'Failed to load starter personas'));
+    return response.json();
+  },
+
   /** Model list with availability for the current key mode. */
   async getModels() {
     const response = await fetch(`${API_BASE}/api/models`);

@@ -34,8 +34,9 @@ class FakeModels:
         self.chairman_prompts = []
 
     async def query_members_parallel(self, members, messages, *, stage=None, emit=None, key_mode=None,
-                                     system=None):
-        self.systems.append(system)
+                                     system=None, systems=None):
+        # One entry per call: the per-member systems, or the shared one for every member
+        self.systems.append(list(systems) if systems is not None else [system] * len(members))
         prompt = messages[-1]["content"]
         is_ranking = "FINAL RANKING:" in prompt
         models = [m["model"] for m in members]
@@ -257,8 +258,9 @@ def test_stage1_sends_answer_length_instruction(fake):
     asyncio.run(go(answer_length="off"))
     asyncio.run(go(answer_length="tight"))
     asyncio.run(go())  # no setting given: default (normal)
+    n = len(MEMBERS)
     assert f.systems == [
-        None, council.STAGE1_TIGHT_INSTRUCTION, council.STAGE1_NORMAL_INSTRUCTION
+        [None] * n, [council.STAGE1_TIGHT_INSTRUCTION] * n, [council.STAGE1_NORMAL_INSTRUCTION] * n
     ]
 
 
@@ -416,9 +418,9 @@ def test_stream_persists_metadata(fake, client):
     ]
     assert [e["type"] for e in events].count("title_complete") == 1
     by_type = {e["type"]: e for e in events}
-    # The snapshot adds persona_id (stage 6) to every member
+    # The snapshot adds persona_id and persona (stage 6) to every member
     assert by_type["stage1_complete"]["metadata"]["council"] == {
-        "members": [{**m, "persona_id": None} for m in MEMBERS], "chairman": CHAIRMAN,
+        "members": [{**m, "persona_id": None, "persona": None} for m in MEMBERS], "chairman": CHAIRMAN,
     }
     label_to_member = by_type["stage2_complete"]["metadata"]["label_to_member"]
     assert sorted(label_to_member.values()) == ["m1", "m3"]

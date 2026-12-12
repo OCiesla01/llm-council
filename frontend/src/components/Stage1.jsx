@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { describeEntry, entryStatus } from '../council';
+import { describeEntry, entryStatus, resolveMember } from '../council';
 import StatusDot from './StatusDot';
 import CostBadge from './CostBadge';
 import { forMember, forStage } from '../costs';
@@ -18,6 +18,7 @@ export default function Stage1({ responses, council, usage, showTitle = true }) 
   const index = found >= 0 ? found : 0;
   const active = items[index];
   const status = entryStatus(responses[index]);
+  const persona = resolveMember(council, responses[index].member_id)?.persona || null;
 
   return (
     <div className="stage stage1">
@@ -43,7 +44,16 @@ export default function Stage1({ responses, council, usage, showTitle = true }) 
       </div>
 
       <div className="tab-content">
-        <div className="model-name">{active.model}</div>
+        <div className="model-name">
+          {active.model}
+          {persona && <span className="persona-name"> - {persona.name}</span>}
+        </div>
+        {persona?.system_prompt && (
+          <details className="persona-prompt" key={responses[index].member_id ?? index}>
+            <summary>Persona</summary>
+            <pre>{persona.system_prompt}</pre>
+          </details>
+        )}
         {active.content && (
           <div className="response-text markdown-content">
             <ReactMarkdown>{active.content}</ReactMarkdown>

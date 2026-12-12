@@ -67,6 +67,7 @@ class SendMessageRequest(BaseModel):
     """Request to send a message in a conversation."""
     content: str
     # {"members": [{provider, model, persona_id?}], "chairman": {provider, model}};
+    # persona_id must name an existing persona; the chairman has none.
     # absent = the default preset. Validated by the endpoint (400, not 422).
     council: Optional[Any] = None
 
@@ -124,6 +125,12 @@ async def put_settings(changes: Any = Body(...)):
     except settings.SettingsFileError as e:
         # The file is left as it is (fix or remove it by hand)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/personas/defaults")
+async def get_default_personas():
+    """The starter personas (for "Restore starters" in the UI)."""
+    return {"personas": settings.starter_personas()}
 
 
 @app.get("/api/models")
@@ -214,14 +221,20 @@ def resolve_council(requested: Any) -> Dict[str, Any]:
     """
     Council snapshot for a message: the requested council or the default preset.
 
+    Personas are resolved here, once per run (name and prompt go into the
+    snapshot).
+
     Raises:
-        settings.SettingsError: the requested council is invalid
+        settings.SettingsError: the requested council is invalid or names an
+            unknown persona
     """
+    personas = settings.get_personas()
     if requested is None:
         members, chairman = settings.default_council()
     else:
         members, chairman = settings.validate_council(requested)
-    return config.build_council(members, chairman)
+        settings.check_persona_refs(members, personas)
+    return config.build_council(members, chairman, personas)
 
 
 @app.post("/api/conversations/{conversation_id}/message/stream")

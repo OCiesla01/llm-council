@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,7 +25,13 @@ THEMES = ("light", "dark", None)
 # Stage 1 conciseness instruction: "off" sends none (see council.stage1_system_prompt)
 ANSWER_LENGTHS = ("off", "normal", "tight")
 
-# Keys PUT /api/settings may change (exchange_rate is read-only)
+# Persona limits (spec stage 6)
+PERSONA_ID_RE = re.compile(r"[a-z0-9_-]{1,40}")
+PERSONA_NAME_MAX = 40
+PERSONA_PROMPT_MAX = 4000
+MAX_PERSONAS = 30
+
+# Keys PUT /api/settings may change (exchange_rate and personas_seeded are read-only)
 WRITABLE_KEYS = (
     "key_mode", "currency", "theme", "presets", "default_preset_id", "personas", "answer_length"
 )
@@ -87,6 +94,61 @@ def defaults() -> Dict[str, Any]:
     }
 
 
+# Starter personas: added once by ensure_settings (personas_seeded), editable
+# and deletable; also served by GET /api/personas/defaults
+_KEEP_ANSWERING = (
+    " Still answer the user's question fully and accurately; this perspective adds to the "
+    "answer, it does not replace it. Do not refuse, and do not role-play or announce the role."
+)
+STARTER_PERSONAS: List[Dict[str, str]] = [
+    {
+        "id": "skeptic",
+        "name": "Skeptic",
+        "system_prompt": (
+            "Answer from the perspective of a careful skeptic. Look for weak or unstated "
+            "assumptions, risks, failure modes and claims that lack evidence, and say what "
+            "would need to be true for the answer to hold. Distinguish what is well "
+            "established from what is uncertain." + _KEEP_ANSWERING
+        ),
+    },
+    {
+        "id": "engineer",
+        "name": "Engineer",
+        "system_prompt": (
+            "Answer from the perspective of a pragmatic engineer. Assess whether the idea is "
+            "feasible, what it would take to build or carry out, and what it would cost in "
+            "time, money and maintenance. Point out simpler alternatives that achieve most of "
+            "the result with less effort." + _KEEP_ANSWERING
+        ),
+    },
+    {
+        "id": "marketer",
+        "name": "Marketer",
+        "system_prompt": (
+            "Answer from the perspective of an experienced marketer. Look at the question "
+            "through the eyes of the customer: who it is for, what problem it solves for them, "
+            "how it is positioned against alternatives, and how it would be explained and sold. "
+            "Keep claims honest and grounded." + _KEEP_ANSWERING
+        ),
+    },
+    {
+        "id": "user_advocate",
+        "name": "User advocate",
+        "system_prompt": (
+            "Answer from the perspective of an advocate for the end user. Focus on what the "
+            "person receiving the result actually needs, and push for simplicity, clarity and "
+            "ease of use. Call out complexity, jargon or features that do not serve that "
+            "need." + _KEEP_ANSWERING
+        ),
+    },
+]
+
+
+def starter_personas() -> List[Dict[str, str]]:
+    """A copy of the starter personas."""
+    return copy.deepcopy(STARTER_PERSONAS)
+
+
 # --- validation ---
 
 def _text(value: Any, what: str) -> str:
@@ -110,9 +172,11 @@ def validate_member(value: Any, what: str = "member") -> Dict[str, Any]:
 
 
 def validate_chairman(value: Any) -> Dict[str, Any]:
-    """{provider, model} from a chairman spec."""
+    """{provider, model} from a chairman spec; the chairman has no persona."""
     if not isinstance(value, dict):
         raise SettingsError("chairman is required")
+    if value.get("persona_id") is not None:
+        raise SettingsError("chairman cannot have a persona")
     return {
         "provider": _text(value.get("provider"), "chairman provider"),
         "model": _text(value.get("model"), "chairman model"),
@@ -156,6 +220,65 @@ def validate_presets(value: Any) -> List[Dict[str, Any]]:
     return presets
 
 
+def validate_persona(value: Any) -> Dict[str, str]:
+    """{id, name, system_prompt} from a persona; name and prompt trimmed."""
+    if not isinstance(value, dict):
+        raise SettingsError("persona must be an object")
+    persona_id = value.get("id")
+    if not isinstance(persona_id, str) or not PERSONA_ID_RE.fullmatch(persona_id):
+        raise SettingsError("persona id must be 1-40 characters: a-z, 0-9, _ or -")
+    name = value.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= PERSONA_NAME_MAX:
+        raise SettingsError(f"persona name must be 1-{PERSONA_NAME_MAX} characters")
+    prompt = value.get("system_prompt")
+    if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= PERSONA_PROMPT_MAX:
+        raise SettingsError(f"persona system_prompt must be 1-{PERSONA_PROMPT_MAX} characters")
+    return {"id": persona_id, "name": name.strip(), "system_prompt": prompt.strip()}
+
+
+def validate_personas(value: Any) -> List[Dict[str, str]]:
+    """Normalized personas; at most MAX_PERSONAS, ids unique."""
+    if not isinstance(value, list):
+        raise SettingsError("personas must be a list")
+    if len(value) > MAX_PERSONAS:
+        raise SettingsError(f"at most {MAX_PERSONAS} personas are allowed")
+    personas = []
+    seen = set()
+    for item in value:
+        persona = validate_persona(item)
+        if persona["id"] in seen:
+            raise SettingsError(f"duplicate persona id {persona['id']}")
+        seen.add(persona["id"])
+        personas.append(persona)
+    return personas
+
+
+def check_persona_refs(members: List[Dict[str, Any]], personas: List[Dict[str, Any]]):
+    """
+    Raises:
+        SettingsError: a member's persona_id is not one of the personas
+    """
+    known = {p["id"] for p in personas}
+    for member in members:
+        persona_id = member.get("persona_id")
+        if persona_id is not None and persona_id not in known:
+            raise SettingsError(f"unknown persona: {persona_id[:40]}")
+
+
+def _clear_unknown_persona_refs(
+    presets: List[Dict[str, Any]], personas: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Presets with persona_id set to None where it names no persona."""
+    known = {p["id"] for p in personas}
+    return [
+        {**preset, "members": [
+            m if m.get("persona_id") in known else {**m, "persona_id": None}
+            for m in preset["members"]
+        ]}
+        for preset in presets
+    ]
+
+
 def _validate_value(key: str, value: Any) -> Any:
     if key == "key_mode":
         if value not in config.KEY_MODES:
@@ -174,10 +297,7 @@ def _validate_value(key: str, value: Any) -> Any:
     if key == "default_preset_id":
         return _text(value, "default_preset_id")
     if key == "personas":
-        # Stage 6 defines the persona fields; stored as given
-        if not isinstance(value, list):
-            raise SettingsError("personas must be a list")
-        return value
+        return validate_personas(value)
     if key == "answer_length":
         if value not in ANSWER_LENGTHS:
             raise SettingsError("answer_length must be off, normal or tight")
@@ -245,6 +365,8 @@ def _with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
         _check_default(full)
     except SettingsError:
         full["default_preset_id"] = full["presets"][0]["id"]
+    # A hand-edited file may name a deleted persona: no persona then
+    full["presets"] = _clear_unknown_persona_refs(full["presets"], full["personas"])
     return full
 
 
@@ -263,6 +385,11 @@ def get_answer_length() -> str:
     return get_settings()["answer_length"]
 
 
+def get_personas() -> List[Dict[str, str]]:
+    """Current personas; cheap (cached file read)."""
+    return get_settings()["personas"]
+
+
 def default_council() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Members and chairman specs of the default preset."""
     full = get_settings()
@@ -272,17 +399,41 @@ def default_council() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     raise SettingsError("no default preset")
 
 
+def _seed_personas(raw: Dict[str, Any]) -> bool:
+    """
+    Add the starter personas whose ids are missing, once (personas_seeded).
+
+    Later deletions are not undone. Invalid stored personas are left alone
+    (and not marked seeded). Returns True if raw changed.
+    """
+    if raw.get("personas_seeded") is True:
+        return False
+    try:
+        personas = validate_personas(raw.get("personas", []))
+    except SettingsError:
+        _warn_once("personas")
+        return False
+    known = {p["id"] for p in personas}
+    for starter in starter_personas():
+        if starter["id"] not in known and len(personas) < MAX_PERSONAS:
+            personas.append(starter)
+    raw["personas"] = personas
+    raw["personas_seeded"] = True
+    return True
+
+
 def ensure_settings() -> Dict[str, Any]:
     """
     Seed missing keys from the defaults and save (startup). Existing values,
-    exchange_rate and unknown keys are kept. An unreadable file is never
-    overwritten.
+    exchange_rate and unknown keys are kept. The starter personas are added
+    once (personas_seeded). An unreadable file is never overwritten.
     """
     with _lock:
         raw = _read()
         missing = {k: v for k, v in defaults().items() if k not in raw}
-        if missing:
-            raw.update(missing)
+        raw.update(missing)
+        seeded = _seed_personas(raw)
+        if missing or seeded:
             _write(raw)
             # Re-read so warnings are keyed by the new file version
             raw = _read()
@@ -332,6 +483,11 @@ def apply_user_settings(changes: Any) -> Dict[str, Any]:
         full = _with_defaults(raw)
         full.update(checked)
         _check_default(full)
+        if "personas" in checked or "presets" in checked:
+            # Preset members never name a deleted persona (saved cleaned)
+            cleaned = _clear_unknown_persona_refs(full["presets"], full["personas"])
+            if cleaned != full["presets"] or "presets" in checked:
+                checked["presets"] = cleaned
         if checked:
             update_settings(checked)
         return get_settings()

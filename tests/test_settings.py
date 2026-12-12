@@ -64,7 +64,8 @@ def test_first_run_seed_takes_key_mode_from_env_and_keeps_other_keys(monkeypatch
     saved = _file()
     assert saved["key_mode"] == "direct"
     assert saved["exchange_rate"] == rate and saved["custom"] == 1
-    assert saved["currency"] == "USD" and saved["theme"] is None and saved["personas"] == []
+    assert saved["currency"] == "USD" and saved["theme"] is None
+    assert saved["personas"] == settings.STARTER_PERSONAS and saved["personas_seeded"] is True
     assert saved["answer_length"] == "normal"
     assert saved["default_preset_id"] == "p1"
     [preset] = saved["presets"]
@@ -91,7 +92,8 @@ def test_seed_only_adds_missing_keys():
     saved = _file()
     assert saved["key_mode"] == "direct" and saved["currency"] == "PLN"
     assert saved["presets"] == [_preset()]
-    assert saved["theme"] is None and saved["personas"] == []
+    assert saved["theme"] is None
+    assert [p["id"] for p in saved["personas"]] == ["skeptic", "engineer", "marketer", "user_advocate"]
     assert saved["answer_length"] == "normal"
 
 

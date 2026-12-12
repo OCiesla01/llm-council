@@ -7,6 +7,7 @@ import {
   newId,
   reasonText,
   sameComposition,
+  firstLine,
   shortName,
 } from '../councilState';
 import './CouncilBar.css';
@@ -38,7 +39,7 @@ export default function CouncilBar({
     setOpen(null);
     setSaveError('');
   };
-  const personaName = (id) => personas.find((p) => p.id === id)?.name || null;
+  const personaOf = (id) => personas.find((p) => p.id === id) || null;
   const avail = (model) => availability(modelIndex, keyMode, model);
 
   const updateMember = (uid, patch) =>
@@ -102,18 +103,18 @@ export default function CouncilBar({
         <div className="chips">
           {council.members.map((m) => {
             const a = avail(m.model);
-            const persona = personaName(m.persona_id);
+            const persona = personaOf(m.persona_id);
             return (
               <button
                 key={m.uid}
                 type="button"
                 className={`chip${a.available ? '' : ' is-unavailable'}`}
                 disabled={disabled}
-                title={`${m.model}${a.available ? '' : ` - ${reasonText(a.reason)}, skipped when sending`}`}
+                title={`${m.model}${persona ? ` - ${persona.name}: ${firstLine(persona.system_prompt)}` : ''}${a.available ? '' : ` - ${reasonText(a.reason)}, skipped when sending`}`}
                 onClick={() => setOpen({ type: 'member', uid: m.uid })}
               >
                 {shortName(m.model)}
-                {persona && <span className="chip-persona"> - {persona}</span>}
+                {persona && <span className="chip-persona"> - {persona.name}</span>}
                 {!a.available && <span className="no-key-tag">{reasonText(a.reason)}</span>}
               </button>
             );
@@ -211,14 +212,14 @@ export default function CouncilBar({
               Remove
             </button>
           </div>
-          {personas.length > 0 && (
+          {(personas.length > 0 || openMember.persona_id) && (
             <label className="popover-field">
               Persona
               <select
                 value={openMember.persona_id ?? ''}
                 onChange={(e) => updateMember(openMember.uid, { persona_id: e.target.value || null })}
               >
-                <option value="">(none)</option>
+                <option value="">(no persona)</option>
                 {personas.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
