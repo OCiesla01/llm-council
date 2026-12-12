@@ -115,7 +115,7 @@ async def get_settings():
 async def put_settings(changes: Any = Body(...)):
     """
     Save a partial update of key_mode, currency, theme, presets,
-    default_preset_id and personas; returns the full settings.
+    default_preset_id, personas and answer_length; returns the full settings.
     """
     try:
         return await asyncio.to_thread(settings.apply_user_settings, changes)
@@ -239,8 +239,9 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
         council_snapshot = await asyncio.to_thread(resolve_council, request.council)
     except settings.SettingsError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    # The whole run uses the key mode of this moment
+    # The whole run uses the key mode and answer length of this moment
     key_mode = await asyncio.to_thread(settings.get_key_mode)
+    answer_length = await asyncio.to_thread(settings.get_answer_length)
 
     # A newer question replaces a run still going in this conversation.
     # Accepted race: two POSTs that both arrive before the first run's start()
@@ -269,6 +270,7 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
         history=history,
         generate_title=generate_title,
         key_mode=key_mode,
+        answer_length=answer_length,
     )
     return RunStreamResponse(run)
 

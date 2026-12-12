@@ -7,6 +7,12 @@ import './SettingsModal.css';
 
 const TABS = ['Council', 'Personas', 'Keys'];
 
+const ANSWER_LENGTHS = [
+  { value: 'off', label: 'Off', hint: "Off: model's natural length." },
+  { value: 'normal', label: 'Normal', hint: 'Normal: direct, no preamble or summary (default).' },
+  { value: 'tight', label: 'Tight', hint: 'Tight: brief, about 200 words.' },
+];
+
 function MonthTotal({ summary }) {
   const { currency, rate } = useCurrency();
   const text = formatMonth(summary, currency, rate);
@@ -72,8 +78,30 @@ function CouncilTab({ settings, onSave, models, council, activePresetId, onLoadP
     }
   };
 
+  const answerLength = settings.answer_length || 'normal';
+
   return (
     <div className="settings-section">
+      <h3>Answer length (Stage 1)</h3>
+      <div className="segmented" role="group" aria-label="Answer length (Stage 1)">
+        {ANSWER_LENGTHS.map((o) => (
+          <button
+            key={o.value}
+            type="button"
+            className={answerLength === o.value ? 'active' : ''}
+            aria-pressed={answerLength === o.value}
+            onClick={() => answerLength !== o.value && run({ answer_length: o.value })}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+      <div className="settings-hint">
+        {ANSWER_LENGTHS.find((o) => o.value === answerLength)?.hint} Applies from the next
+        question. Shorter answers also cut Stage 2 and Stage 3 cost, because every model reads
+        them.
+      </div>
+
       <h3>Presets</h3>
       {presets.length === 0 && <div className="settings-hint">No presets yet.</div>}
       <ul className="preset-list">

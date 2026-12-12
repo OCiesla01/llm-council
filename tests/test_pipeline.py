@@ -29,8 +29,13 @@ class FakeModels:
         self.stage2_fail_positions = set(stage2_fail_positions)
         self.chairman_error = chairman_error
         self.parallel_calls = []
+        self.systems = []
+        self.single_systems = []
+        self.chairman_prompts = []
 
-    async def query_members_parallel(self, members, messages, *, stage=None, emit=None, key_mode=None):
+    async def query_members_parallel(self, members, messages, *, stage=None, emit=None, key_mode=None,
+                                     system=None):
+        self.systems.append(system)
         prompt = messages[-1]["content"]
         is_ranking = "FINAL RANKING:" in prompt
         models = [m["model"] for m in members]
@@ -50,10 +55,12 @@ class FakeModels:
         return results
 
     async def query_member(self, member, messages, timeout=None, *, stage=None, emit=None, on_usage=None,
-                           key_mode=None):
+                           key_mode=None, system=None):
+        self.single_systems.append(system)
         # Single calls: the chairman and the title model
         if "Generate a very short title" in messages[-1]["content"]:
             return "Test Title", None
+        self.chairman_prompts.append(messages[-1]["content"])
         if self.chairman_error:
             return None, self.chairman_error
         return f"synthesis by {member['model']}", None
@@ -74,7 +81,9 @@ def _run(user_query="Q?", members=MEMBERS):
         s1 = await council.stage1_collect_responses(user_query, members)
         s2, l2m = await council.stage2_collect_rankings(user_query, s1, members, rng=random.Random(7))
         agg = council.calculate_aggregate_rankings(s2, l2m)
-        s3 = await council.stage3_synthesize_final(user_query, s1, s2, members, CHAIRMAN)
+        s3 = await council.stage3_synthesize_final(
+            user_query, s1, s2, members, CHAIRMAN, label_to_member=l2m, aggregate_rankings=agg
+        )
         return s1, s2, l2m, agg, s3
     return asyncio.run(go())
 
@@ -144,15 +153,159 @@ def test_chairman_prompt_uses_member_labels(fake, monkeypatch):
     fake()
     seen = {}
 
-    async def chairman_call(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None):
+    async def chairman_call(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None, system=None):
         seen["prompt"] = messages[-1]["content"]
         return "ok", None
 
     monkeypatch.setattr(council, "query_member", chairman_call)
     _run()
-    assert "Model: same\n" in seen["prompt"]
-    assert "Model: same #2\n" in seen["prompt"]
-    assert "Model: a/same" not in seen["prompt"]
+    # Stage 2 rankers are listed by member label
+    assert "Model: same\nRanking:" in seen["prompt"]
+    assert "Model: same #2\nRanking:" in seen["prompt"]
+    assert "a/same" not in seen["prompt"].split("STAGE 2")[1]
+
+
+def _capture_chairman(monkeypatch):
+    seen = {}
+
+    async def chairman_call(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None,
+                            system=None):
+        seen["prompt"] = messages[-1]["content"]
+        return "ok", None
+
+    monkeypatch.setattr(council, "query_member", chairman_call)
+    return seen
+
+
+def test_chairman_prompt_maps_letters_and_has_aggregate(fake, monkeypatch):
+    fake()
+    seen = _capture_chairman(monkeypatch)
+    s1, s2, l2m, agg, _s3 = _run()
+    prompt = seen["prompt"]
+    labels = {m["id"]: m["label"] for m in MEMBERS}
+    content = {e["member_id"]: e["content"] for e in s1}
+
+    # Answers as "Response <letter> (<label>):", in letter order, each once
+    stage1 = prompt.split("STAGE 1 - Individual Responses:\n")[1].split("\n\nSTAGE 2")[0]
+    assert stage1 == "\n\n".join(
+        f"Response {letter} ({labels[l2m[letter]]}):\n{content[l2m[letter]]}"
+        for letter in ["A", "B", "C"]
+    )
+    assert "Model: " not in stage1
+
+    # Compact aggregate block from calculate_aggregate_rankings (every ranker: B, A)
+    stage2 = prompt.split("STAGE 2 - Peer Rankings:\n")[1]
+    expected_block = (
+        "Aggregate peer ranking (best first):\n"
+        f"1. Response B ({labels[l2m['B']]}) - avg position 1, 3 votes\n"
+        f"2. Response A ({labels[l2m['A']]}) - avg position 2, 3 votes\n\n"
+    )
+    assert stage2.startswith(expected_block)
+    assert prompt.count("Aggregate peer ranking") == 1
+
+    # Stage 2 evaluations unchanged and once each
+    assert prompt.count("Model: ") == len(s2)
+    assert prompt.count("FINAL RANKING:") == len(s2)
+    for entry in s1:
+        assert prompt.count(entry["content"]) == 1
+
+
+def test_chairman_aggregate_computed_when_not_passed(fake, monkeypatch):
+    fake()
+    seen = _capture_chairman(monkeypatch)
+
+    async def go():
+        s1 = await council.stage1_collect_responses("Q?", MEMBERS)
+        s2, l2m = await council.stage2_collect_rankings("Q?", s1, MEMBERS, rng=random.Random(7))
+        await council.stage3_synthesize_final("Q?", s1, s2, MEMBERS, CHAIRMAN, label_to_member=l2m)
+        return l2m
+
+    l2m = asyncio.run(go())
+    assert f"1. Response B ({MEMBERS[int(l2m['B'][1:]) - 1]['label']}) - avg position 1, 3 votes" in seen["prompt"]
+
+
+def test_chairman_prompt_when_stage2_skipped_keeps_label_format(fake, monkeypatch):
+    fake(stage1_fail_positions={1, 2})
+    seen = _capture_chairman(monkeypatch)
+    s1, s2, l2m, agg, _s3 = _run()
+    assert s2 == [] and l2m == {} and agg == []
+    prompt = seen["prompt"]
+    stage1 = prompt.split("STAGE 1 - Individual Responses:\n")[1].split("\n\nSTAGE 2")[0]
+    assert stage1 == "Model: same\nResponse: answer 0 from a/same"
+    assert "Response A" not in prompt
+    assert "Aggregate peer ranking" not in prompt
+
+
+def test_stage2_prompt_reveals_no_member_identity(fake, monkeypatch):
+    f = fake()
+    _capture_chairman(monkeypatch)
+    _run()
+    ranking_prompt = f.parallel_calls[1][1]
+    # The fake answers do not contain the labels themselves, so any label is a leak
+    for member in MEMBERS:
+        assert f"({member['label']})" not in ranking_prompt
+        assert f"Model: {member['label']}" not in ranking_prompt
+    assert "Aggregate peer ranking" not in ranking_prompt
+
+
+def test_stage1_sends_answer_length_instruction(fake):
+    f = fake()
+
+    async def go(**kwargs):
+        await council.stage1_collect_responses("Q?", MEMBERS, **kwargs)
+
+    asyncio.run(go(answer_length="off"))
+    asyncio.run(go(answer_length="tight"))
+    asyncio.run(go())  # no setting given: default (normal)
+    assert f.systems == [
+        None, council.STAGE1_TIGHT_INSTRUCTION, council.STAGE1_NORMAL_INSTRUCTION
+    ]
+
+
+def test_stage2_prompt_asks_for_short_unbiased_evaluations():
+    s1 = [
+        {"member_id": "m1", "content": "one", "error": None},
+        {"member_id": "m2", "content": "two", "error": None},
+    ]
+    _rankers, _l2m, messages = council.build_stage2_plan("Q?", s1, MEMBERS, random.Random(1))
+    prompt = messages[0]["content"]
+    assert "in 1-3 sentences: its main strength, its main flaw, and any factual error" in prompt
+    assert "Judge correctness and usefulness; do not reward length or style." in prompt
+    # The strict ranking format is unchanged
+    assert 'Start with the line "FINAL RANKING:" (all caps, with colon)' in prompt
+    assert '(e.g., "1. Response A")' in prompt
+    assert "FINAL RANKING:\n1. Response C\n2. Response A\n3. Response B" in prompt
+    # A reply following the prompt's own example still parses
+    example = prompt.split("Example of the correct format for your ENTIRE response:")[1]
+    assert council.parse_ranking_from_text(example) == ["C", "A", "B"]
+
+
+def test_chairman_prompt_content(fake, monkeypatch):
+    f = fake()
+    seen = {}
+
+    async def chairman_call(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None,
+                            system=None):
+        seen["prompt"] = messages[-1]["content"]
+        seen["system"] = system
+        return "ok", None
+
+    monkeypatch.setattr(council, "query_member", chairman_call)
+    s1, s2, *_ = _run(user_query="Why is the sky blue?")
+    prompt = seen["prompt"]
+    assert "Original Question: Why is the sky blue?" in prompt
+    assert (
+        "Write the final answer for the user directly; no preamble about the council process "
+        "unless it matters. Answer in the language of the question."
+    ) in prompt
+    # Every Stage 1 answer and every Stage 2 evaluation appears exactly once
+    # (the fake rankers all return the same text)
+    for entry in s1:
+        assert prompt.count(entry["content"]) == 1
+    assert prompt.count(s2[0]["content"]) == len(s2)
+    assert prompt.count("FINAL RANKING:") == len(s2)
+    # Stage 3 gets no conciseness system instruction
+    assert seen["system"] is None
 
 
 def test_all_stage1_fail_gives_empty_stage2(fake):
@@ -172,7 +325,7 @@ def test_all_stage1_fail_gives_empty_stage2(fake):
 def test_parallel_results_by_position_with_duplicates(monkeypatch):
     calls = []
 
-    async def fake_query(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None):
+    async def fake_query(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None, system=None):
         calls.append(member["model"])
         if len(calls) == 2:
             raise RuntimeError("boom")
@@ -251,7 +404,7 @@ def client(monkeypatch, tmp_path, default_council):
 
 
 def test_stream_persists_metadata(fake, client):
-    fake(stage1_fail_positions={1})
+    f = fake(stage1_fail_positions={1})
     conv = client.post("/api/conversations", json={}).json()
     response = client.post(f"/api/conversations/{conv['id']}/message/stream", json={"content": "Q?"})
     events = _read_events(response)
@@ -282,6 +435,13 @@ def test_stream_persists_metadata(fake, client):
     assert message["aggregate_rankings"] == by_type["stage2_complete"]["metadata"]["aggregate_rankings"]
     assert message["stage1"][1]["error"] == "Timeout"
     assert saved["title"] == "Test Title"
+
+    # run.py passes the Stage 2 mapping and aggregate to the chairman
+    (prompt,) = f.chairman_prompts
+    for letter, member_id in label_to_member.items():
+        label = next(m["label"] for m in MEMBERS if m["id"] == member_id)
+        assert f"Response {letter} ({label}):\n" in prompt
+    assert "Aggregate peer ranking (best first):\n1. Response B" in prompt
 
 
 def test_stream_all_members_fail_finishes_cleanly(fake, client):

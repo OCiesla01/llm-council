@@ -37,7 +37,8 @@ class CouncilRun:
     folded into the partial state, so a cancelled run can save the text
     that already arrived.
 
-    The key mode is read once at creation; every call in the run uses it.
+    The key mode and the answer length are read once at creation; every
+    call in the run uses them.
     """
 
     def __init__(
@@ -50,7 +51,8 @@ class CouncilRun:
         history: Optional[List[Dict[str, str]]] = None,
         generate_title: bool = False,
         rng: Optional[random.Random] = None,
-        key_mode: Optional[str] = None
+        key_mode: Optional[str] = None,
+        answer_length: Optional[str] = None
     ):
         self.conversation_id = conversation_id
         self.user_query = user_query
@@ -62,6 +64,8 @@ class CouncilRun:
         self.rng = rng if rng is not None else random.Random()
         # Snapshot: switching the key mode mid-run never mixes modes in one run
         self.key_mode = key_mode if key_mode is not None else settings.get_key_mode()
+        # Snapshot too: a mid-run change applies from the next question
+        self.answer_length = answer_length if answer_length is not None else settings.get_answer_length()
 
         self.events: asyncio.Queue = asyncio.Queue()
         # new -> running -> finalizing -> closed
@@ -185,7 +189,8 @@ class CouncilRun:
         # Stage 1: every member answers (with the conversation history)
         self._reached_stage = 1
         stage1 = await council.stage1_collect_responses(
-            query, members, history=self.history, emit=emit, key_mode=self.key_mode
+            query, members, history=self.history, emit=emit, key_mode=self.key_mode,
+            answer_length=self.answer_length
         )
         self.stage1 = stage1
         emit({"type": "stage1_complete", "data": stage1, "metadata": {"council": self.council}})
@@ -225,7 +230,9 @@ class CouncilRun:
             self._chairman_called = True
             stage3 = await council.stage3_synthesize_final(
                 query, stage1, self.stage2, members, self.chairman,
-                history=self.history, emit=emit, key_mode=self.key_mode
+                history=self.history, emit=emit, key_mode=self.key_mode,
+                label_to_member=self.label_to_member,
+                aggregate_rankings=self.aggregate_rankings
             )
         else:
             stage3 = {

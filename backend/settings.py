@@ -1,4 +1,4 @@
-"""data/settings.json: key mode, currency, theme, presets, personas and the USD/PLN rate."""
+"""data/settings.json: key mode, currency, theme, presets, personas, answer length and the USD/PLN rate."""
 
 import copy
 import json
@@ -21,9 +21,13 @@ _cache_key: Optional[Tuple[str, int, int]] = None
 
 CURRENCIES = ("USD", "PLN")
 THEMES = ("light", "dark", None)
+# Stage 1 conciseness instruction: "off" sends none (see council.stage1_system_prompt)
+ANSWER_LENGTHS = ("off", "normal", "tight")
 
 # Keys PUT /api/settings may change (exchange_rate is read-only)
-WRITABLE_KEYS = ("key_mode", "currency", "theme", "presets", "default_preset_id", "personas")
+WRITABLE_KEYS = (
+    "key_mode", "currency", "theme", "presets", "default_preset_id", "personas", "answer_length"
+)
 
 
 class SettingsError(ValueError):
@@ -79,6 +83,7 @@ def defaults() -> Dict[str, Any]:
         "presets": [default_preset()],
         "default_preset_id": "p1",
         "personas": [],
+        "answer_length": "normal",
     }
 
 
@@ -173,6 +178,10 @@ def _validate_value(key: str, value: Any) -> Any:
         if not isinstance(value, list):
             raise SettingsError("personas must be a list")
         return value
+    if key == "answer_length":
+        if value not in ANSWER_LENGTHS:
+            raise SettingsError("answer_length must be off, normal or tight")
+        return value
     raise SettingsError(f"unknown setting {key[:40]}")
 
 
@@ -247,6 +256,11 @@ def get_settings() -> Dict[str, Any]:
 def get_key_mode() -> str:
     """Current key mode ("openrouter" or "direct"); cheap (cached file read)."""
     return get_settings()["key_mode"]
+
+
+def get_answer_length() -> str:
+    """Stage 1 answer length ("off", "normal" or "tight"); cheap (cached file read)."""
+    return get_settings()["answer_length"]
 
 
 def default_council() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:

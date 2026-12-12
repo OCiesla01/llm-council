@@ -65,6 +65,7 @@ def test_first_run_seed_takes_key_mode_from_env_and_keeps_other_keys(monkeypatch
     assert saved["key_mode"] == "direct"
     assert saved["exchange_rate"] == rate and saved["custom"] == 1
     assert saved["currency"] == "USD" and saved["theme"] is None and saved["personas"] == []
+    assert saved["answer_length"] == "normal"
     assert saved["default_preset_id"] == "p1"
     [preset] = saved["presets"]
     assert preset["id"] == "p1" and preset["name"] == "Default"
@@ -91,6 +92,14 @@ def test_seed_only_adds_missing_keys():
     assert saved["key_mode"] == "direct" and saved["currency"] == "PLN"
     assert saved["presets"] == [_preset()]
     assert saved["theme"] is None and saved["personas"] == []
+    assert saved["answer_length"] == "normal"
+
+
+def test_seed_keeps_saved_answer_length():
+    _write_file({"answer_length": "off"})
+    settings.ensure_settings()
+    assert _file()["answer_length"] == "off"
+    assert settings.get_answer_length() == "off"
 
 
 def test_invalid_stored_values_fall_back_to_defaults():
@@ -101,6 +110,13 @@ def test_invalid_stored_values_fall_back_to_defaults():
     assert full["presets"][0]["id"] == "p1" and full["default_preset_id"] == "p1"
     # The file is not rewritten by a read
     assert _file()["key_mode"] == "both"
+
+
+@pytest.mark.parametrize("stored", ["short", None, 3, ["tight"]])
+def test_invalid_stored_answer_length_falls_back_to_normal(stored):
+    _write_file({"answer_length": stored})
+    assert settings.get_settings()["answer_length"] == "normal"
+    assert settings.get_answer_length() == "normal"
 
 
 def test_unreadable_file_is_not_overwritten():
@@ -127,7 +143,10 @@ def test_hand_edit_is_picked_up():
 
 def test_get_settings_returns_full_settings(client):
     body = client.get("/api/settings").json()
-    assert set(body) >= {"key_mode", "currency", "theme", "presets", "default_preset_id", "personas"}
+    assert set(body) >= {
+        "key_mode", "currency", "theme", "presets", "default_preset_id", "personas", "answer_length"
+    }
+    assert body["answer_length"] == "normal"
     assert body["key_mode"] == "openrouter"
     assert len(body["presets"][0]["members"]) == 7
 
@@ -187,6 +206,25 @@ def test_put_invalid_returns_400_and_saves_nothing(client, changes, detail):
     response = client.put("/api/settings", json=changes)
     assert response.status_code == 400
     assert response.json() == {"detail": detail}
+    assert _file() == before
+
+
+@pytest.mark.parametrize("value", ["off", "normal", "tight"])
+def test_put_answer_length(client, value):
+    settings.ensure_settings()
+    body = client.put("/api/settings", json={"answer_length": value}).json()
+    assert body["answer_length"] == value
+    assert _file()["answer_length"] == value
+    assert settings.get_answer_length() == value
+
+
+@pytest.mark.parametrize("value", ["short", "", None, 1, "Tight"])
+def test_put_invalid_answer_length_returns_400(client, value):
+    settings.ensure_settings()
+    before = _file()
+    response = client.put("/api/settings", json={"answer_length": value})
+    assert response.status_code == 400
+    assert response.json() == {"detail": "answer_length must be off, normal or tight"}
     assert _file() == before
 
 

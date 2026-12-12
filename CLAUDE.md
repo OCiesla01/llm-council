@@ -54,11 +54,13 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `query_member(member, messages, timeout=None, *, stage, emit)`: resolves the provider via `get_provider`, calls `collect` with `on_delta`; emits `member_delta` per fragment, then `member_complete` (with usage) or `member_error`; returns `(content or None, safe error or None)`
 - `query_members_parallel(members, messages, *, stage, emit)`: one explicit child task per member, `asyncio.wait` (not gather); on cancel every child is cancelled and awaited before the cancellation propagates; unexpected exceptions become safe errors
 - `count_successful(stage1)`, `build_history(messages)`: history is earlier user questions plus the final Stage 3 answers of **complete** exchanges only (no Stages 1-2; cancelled, failed and unanswered exchanges are left out)
-- `stage1_collect_responses(query, members, *, history, emit)`: every member answers, with the history; entries `{member_id, content, error}`
+- `stage1_collect_responses(query, members, *, history, emit, key_mode, answer_length)`: every member answers, with the history; entries `{member_id, content, error}`. `answer_length` goes through `stage1_system_prompt()` to the `system` param of `query_members_parallel` / `query_member` (`collect` gets it). Only Stage 1 calls get a system instruction; `off` sends none. Unknown values use `normal`.
+- `get_answer_length()` (`settings.py`) is read once per run by `CouncilRun` (`answer_length` snapshot, like `key_mode`), so a change applies from the next question.
 - `build_stage2_plan(query, stage1, members, rng)`: no model calls; shuffles the successful answers (`rng` injectable for tests), labels them A, B, C, ...; returns `(rankers, label_to_member like {"A": "m2"}, messages)`. Only members that answered Stage 1 rank, in council order.
 - `stage2_run_rankings(rankers, messages, *, emit)`: the ranking calls; each entry `{member_id, content, parsed_ranking, error}`; `parsed_ranking` holds bare letters
 - `stage2_collect_rankings(...)`: plan + run in one call (skips under `MIN_ANSWERS_FOR_REVIEW` = 2 answers)
-- `stage3_synthesize_final(query, stage1, stage2, members, chairman, *, history, emit)`: chairman synthesizes from successful responses + rankings, with the history first; result has `member_id: "chairman"`
+- `stage2_run_rankings` prompt: each evaluation is 1-3 sentences (strength, flaw, factual error) and must not reward length or style; the `FINAL RANKING:` format is unchanged. Rankers see only anonymous labels.
+- `stage3_synthesize_final(query, stage1, stage2, members, chairman, *, history, emit, label_to_member=None, aggregate_rankings=None)`: chairman synthesizes from successful responses + rankings, with the history first; result has `member_id: "chairman"`. When the Stage 2 mapping covers the successful answers, answers are listed as `Response <letter> (<label>)` and an aggregate ranking block is added (computed if not passed); otherwise the `Model: ... Response: ...` format. The prompt asks for a direct answer in the question's language.
 - `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
 - `calculate_aggregate_rankings()`: Returns `[{member_id, avg_position, votes}]` sorted best first
 - `generate_conversation_title()`: title model, 30 s timeout; falls back to "New Conversation"
@@ -70,7 +72,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `start()` starts the task (once) and registers it in `ACTIVE_RUNS` (strong refs by conversation id). `stop()` cancels it (idempotent; no-op after finalizing). `wait_closed()` waits until the message is saved and the stream ended.
 - `RunStreamResponse` (a `StreamingResponse`): `__call__` starts the run, sends, and in `finally` calls `stop()` and then `wait_closed()` under `anyio.move_on_after(CLOSE_TIMEOUT, shield=True)` (10 s). **Why this shape:** Stop is detected through Starlette 0.50's task-group disconnect branch, which relies on ASGI spec 2.3. If an uvicorn upgrade reports spec 2.4, Stop detection may break: re-test Stop after any uvicorn upgrade.
 - A new question in a conversation with a running run stops that run first and waits up to `CLOSE_TIMEOUT`.
-- `key_mode` is snapshotted at construction (`settings.get_key_mode()`) and passed to every call, so one run never mixes key modes even if the setting changes while it runs. `council` on the message is `{members, chairman}` from `build_council()`.
+- `key_mode` is snapshotted at construction (`settings.get_key_mode()`) and passed to every call, so one run never mixes key modes even if the setting changes while it runs. `answer_length` is snapshotted the same way. `council` on the message is `{members, chairman}` from `build_council()`.
 - Title: generated in its own task while the conversation title is still `DEFAULT_TITLE`; `title_complete` is emitted, and `_finalize` writes the title in its own try so a failure never blocks saving the answer.
 - Usage: `_usage_records()` gives one record per call made (stages 1-3 and the title); a call still in flight at Stop gets an `unknown` record. `_finalize` prices records without cost (`_estimate_costs`), then saves; the terminal `complete` and `error` events carry the saved `usage`.
 - Stage 2 is skipped under 2 successful answers (`stage2_complete` with `metadata.skipped: true`; no `stage2_start`).
@@ -99,7 +101,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Re-read when the file's mtime or size changes; an invalid file falls back to the seed with a warning
 
 **`settings.py`** / **`exchange_rate.py`**
-- `data/settings.json`: `{key_mode, currency, theme, presets[{id, name, members[{provider, model, persona_id}], chairman{provider, model}}], default_preset_id, personas, exchange_rate}`. Preset ids are unique (generated by the frontend); a council needs at least 2 members (`MIN_MEMBERS`) and has no upper cap (the UI warns above 6). `personas` is stored as given (stage 6 defines the fields). `theme`: `light`, `dark` or null (system). `currency`: `USD` or `PLN` (display only; stored amounts stay USD).
+- `data/settings.json`: `{key_mode, currency, theme, presets[{id, name, members[{provider, model, persona_id}], chairman{provider, model}}], default_preset_id, personas, answer_length, exchange_rate}`. Preset ids are unique (generated by the frontend); a council needs at least 2 members (`MIN_MEMBERS`) and has no upper cap (the UI warns above 6). `personas` is stored as given (stage 6 defines the fields). `theme`: `light`, `dark` or null (system). `currency`: `USD` or `PLN` (display only; stored amounts stay USD). `answer_length`: `off`, `normal` (default) or `tight`; selects the Stage 1 system instruction (see Token saving). Validated in PUT (400 otherwise); `get_answer_length()` returns `normal` for an invalid stored value.
 - `ensure_settings()` runs at startup: missing keys get defaults (the first-run preset comes from `config.py`); existing values, `exchange_rate` and unknown keys are kept. An unreadable file is never overwritten.
 - `get_settings()` replaces invalid known keys with defaults (one warning per file version); `get_key_mode()` is a cached file read; `default_council()` returns the default preset's members and chairman.
 - `apply_user_settings()` validates a PUT: invalid values raise `SettingsError` and nothing is saved; an unreadable file raises `SettingsFileError`. `update_settings()` merges top-level keys and keeps unknown keys.
@@ -185,7 +187,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Unavailable members (no key) are greyed out and skipped when sending. Sending is blocked with fewer than 2 available members or an unavailable chairman (`blockReason`); more than 6 members shows a warning.
 - `components/CouncilBar.jsx`: preset select, member chips (model and persona), chairman chip, `+` to add, and save as preset (new name or overwrite). Edits change the active council only; the preset changes when saved.
 - `components/ModelList.jsx`: searchable list from `GET /api/models` (name, provider, price per 1M tokens in the display currency), at most 80 rows shown.
-- `components/SettingsModal.jsx`: tabs Council (presets), Personas (placeholder until stage 6), Keys (provider status and the check button); also key mode, currency, theme and the month total.
+- `components/SettingsModal.jsx`: tabs Council (presets and the Answer length control: off / normal / tight, applies from the next question), Personas (placeholder until stage 6), Keys (provider status and the check button); also key mode, currency, theme and the month total.
 - Theme: CSS variables in `index.css` (`:root` light, `[data-theme='dark']` dark); `settings.theme` null follows the system. `localStorage` `council.theme` mirrors the value so the script in `index.html` sets `data-theme` before first paint.
 - Currency comes from settings. The old localStorage `council.currency` is migrated once on load, then removed.
 - New conversation reuses an existing empty conversation instead of creating another.
@@ -209,6 +211,13 @@ The Stage 2 prompt is very specific to ensure parseable output:
 ```
 
 This strict format allows reliable parsing while still getting thoughtful evaluations.
+
+### Token saving
+- Why: Stage 1 answers are billed about 3 times (answer, evaluation input, chairman input) and Stage 2 evaluations about 2 times, so verbosity multiplies cost.
+- Stage 1: a short plain system instruction (`answer_length`: `normal` = direct, matched length, no preamble or closing summary, full sentences, question's language; `tight` adds about 200 words). Setting in `data/settings.json`, default `normal`; `off` sends none.
+- Stage 2: evaluations in 1-3 sentences; length and style are not rewarded. The FINAL RANKING format is unchanged.
+- Stage 3: the chairman sees the letter-to-model mapping and the aggregate ranking instead of anonymous model blocks only.
+- Deliberately not a caveman-style skill pack: a short plain instruction gives the saving without making the answers harder to read.
 
 ### De-anonymization Strategy
 - Models receive: "Response A", "Response B", etc. (only successful Stage 1 answers get labels, in shuffled order)
@@ -273,7 +282,7 @@ The council and chairman are chosen in the UI and saved as presets in `data/sett
 
 ## Testing Notes
 
-Tests live in `tests/` (239 tests). Run `uv run pytest -q` from the repo root. Tests use mocks only (mock streams, `httpx.MockTransport` for adapters, no network); never add tests that call real providers.
+Tests live in `tests/` (265 tests). Run `uv run pytest -q` from the repo root. Tests use mocks only (mock streams, `httpx.MockTransport` for adapters, no network); never add tests that call real providers.
 - `tests/conftest.py` (autouse): data paths (conversations, settings, models, catalog cache) point at `tmp_path`, `KEY_MODE` is forced to openrouter, and every real httpx transport raises. The pricing and NBP modules take a `_transport` for mocks.
 
 ## Data Flow Summary

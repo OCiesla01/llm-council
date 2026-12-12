@@ -27,7 +27,6 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 - The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
 - `npm audit` reports 18 vulnerabilities (1 critical) after npm install - fixing changes dependencies, needs user approval.
 - On Windows PowerShell use `npm.cmd` if script execution is disabled.
-- Token-saving prompt changes, approved by the user as a separate commit after stage 5: stage 1 concise setting (default normal), short stage 2 evaluations, shorter chairman input.
 - A failed theme or currency PUT keeps the optimistic value until reload.
 - An empty conversation whose send was rejected with 400 is not reused.
 - A new run may overlap a previous run that is still saving if it does not close within `CLOSE_TIMEOUT` (single user, accepted).
@@ -35,6 +34,10 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 ## Decisions
 - Google in direct mode: use Google's OpenAI-compatible endpoint via OpenAICompatProvider (user, 2026-12-11). Fall back to a separate adapter only if usage reporting or streaming turns out incomplete; ask the user first.
 - Providers deepseek, zai and moonshot added for direct mode (user).
+- `answer_length` default `normal` (`off` | `normal` | `tight`); Stage 1 only, read once per run.
+- Stage 2 evaluations are short (1-3 sentences); length and style are not rewarded; the FINAL RANKING format is unchanged.
+- Chairman sees the letter-to-model mapping and the aggregate ranking when Stage 2 ran (anonymous labels stay for rankers).
+- Token saving not done (possible later): reasoning effort per stage, history trimming, prompt caching (needs cached-token cost accounting first).
 - `KEY_MODE` env var is only the first-run default of `settings.key_mode`; `data/settings.json` is the source of truth (stage 5).
 - Direct model ids and prices come from `data/models.json` (git-ignored; seeded from `backend/models.default.json`, which has ids and prices).
 - Hooks run with the full path to Python 3.13 (`python` is not on PATH).
@@ -112,4 +115,11 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - Settings modal: Council, Personas (placeholder), Keys; light/dark theme via CSS variables; currency in settings
   - New conversation reuses an empty one; app icon and title
   - 239 tests (mocks only); `npm run build` and `npm run lint` pass
+  - Live check passed (user)
+- Token saving (between stages 5 and 6)
+  - `answer_length` setting (`off` | `normal` default | `tight`) in `data/settings.json`, validated in PUT; Stage 1 system instruction only; Settings modal Council tab control
+  - Each run snapshots `answer_length`
+  - Stage 2 evaluations in 1-3 sentences; length and style not rewarded
+  - Chairman sees `Response <letter> (<label>)` and the aggregate ranking; answers in the question's language
+  - 265 tests (mocks only); `npm run build` and `npm run lint` pass
   - Live check passed (user)

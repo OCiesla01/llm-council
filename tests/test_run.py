@@ -61,6 +61,7 @@ class Fakes:
         self.hang = set(hang)
         self.cost = cost
         self.calls = []
+        self.systems = []
         self.opened = []
         self.closed = []
 
@@ -76,6 +77,9 @@ class Fakes:
             return f"final by {model}"
         return "Test Title"
 
+    def systems_of(self, kind):
+        return [system for k, system in self.systems if k == kind]
+
     def calls_of(self, kind):
         return [(model, messages) for k, model, messages in self.calls if k == kind]
 
@@ -89,6 +93,7 @@ class FakeProvider:
         kind = kind_of(messages)
         key = (kind, model)
         fakes.calls.append((kind, model, messages))
+        fakes.systems.append((kind, system))
         fakes.opened.append(key)
         try:
             await asyncio.sleep(0)
@@ -599,6 +604,59 @@ def test_history_goes_to_stage1_and_chairman_only(env):
             assert len(messages) == 1 and "old q" not in messages[0]["content"]
 
 
+# --- answer length (stage 1 system instruction) ---
+
+@pytest.mark.parametrize("answer_length, expected", [
+    ("off", None),
+    ("normal", council.STAGE1_NORMAL_INSTRUCTION),
+    ("tight", council.STAGE1_TIGHT_INSTRUCTION),
+])
+def test_stage1_system_instruction_by_answer_length(env, answer_length, expected):
+    install, saves = env
+    fakes = install()
+    new_conversation()
+    run_to_end(answer_length=answer_length, generate_title=True)
+
+    assert fakes.systems_of("answer") == [expected] * len(MEMBERS)
+    # Rankings, the chairman and the title never get it
+    for kind in ("rank", "chair", "title"):
+        assert fakes.systems_of(kind) and set(fakes.systems_of(kind)) == {None}
+    # Not stored in the council snapshot
+    assert saved_messages()[1]["council"] == {"members": MEMBERS, "chairman": CHAIRMAN}
+
+
+def test_stage1_instruction_texts():
+    normal = council.STAGE1_NORMAL_INSTRUCTION
+    assert "Answer in the language of the question." in normal
+    assert "Use full sentences." in normal
+    tight = council.STAGE1_TIGHT_INSTRUCTION
+    assert tight.startswith(normal) and "under about 200 words" in tight
+    assert council.stage1_system_prompt("off") is None
+    # Unknown or missing values use the default (normal)
+    assert council.stage1_system_prompt(None) == normal
+    assert council.stage1_system_prompt("huge") == normal
+
+
+def test_answer_length_snapshot_per_run(env):
+    install, saves = env
+    fakes = install()
+    new_conversation()
+    settings.update_settings({"answer_length": "tight"})
+
+    async def go():
+        run = make_run()
+        # Changed after the run was created: this run keeps "tight"
+        settings.update_settings({"answer_length": "off"})
+        run.start()
+        await drain(run)
+        await run.wait_closed()
+        return run
+
+    run = asyncio.run(go())
+    assert run.answer_length == "tight"
+    assert fakes.systems_of("answer") == [council.STAGE1_TIGHT_INSTRUCTION] * len(MEMBERS)
+
+
 # --- crash repair ---
 
 def test_with_missing_answers_repairs_on_read():
@@ -687,6 +745,20 @@ def test_second_message_gets_history_of_first(env, client):
         {"role": "assistant", "content": "final by p/chair"},
         {"role": "user", "content": "second"},
     ]
+
+
+def test_stream_endpoint_uses_answer_length_setting(env, client):
+    install, saves = env
+    fakes = install()
+    conv = client.post("/api/conversations", json={}).json()
+    assert client.put("/api/settings", json={"answer_length": "off"}).status_code == 200
+    _post(client, conv["id"], "first")
+    assert set(fakes.systems_of("answer")) == {None}
+
+    fakes.systems.clear()
+    client.put("/api/settings", json={"answer_length": "tight"})
+    _post(client, conv["id"], "second")
+    assert set(fakes.systems_of("answer")) == {council.STAGE1_TIGHT_INSTRUCTION}
 
 
 def test_get_conversation_repairs_unanswered_question(env, client):

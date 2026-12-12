@@ -16,6 +16,32 @@ TITLE_STAGE = "title"
 # Stage 2 needs at least this many successful Stage 1 answers (spec)
 MIN_ANSWERS_FOR_REVIEW = 2
 
+# Stage 1 system instructions by answer length (settings "answer_length");
+# "off" sends none. Plain full sentences, never a forced language.
+STAGE1_NORMAL_INSTRUCTION = (
+    "Answer directly and completely. Match the length to the question: no preamble, "
+    "no restating the question, no closing summary or offers. Use full sentences. "
+    "Answer in the language of the question."
+)
+STAGE1_TIGHT_INSTRUCTION = (
+    STAGE1_NORMAL_INSTRUCTION + " Keep it brief - prefer under about 200 words unless "
+    "the question clearly needs more; omit secondary details."
+)
+STAGE1_SYSTEM_PROMPTS = {
+    "off": None,
+    "normal": STAGE1_NORMAL_INSTRUCTION,
+    "tight": STAGE1_TIGHT_INSTRUCTION,
+}
+DEFAULT_ANSWER_LENGTH = "normal"
+
+
+def stage1_system_prompt(answer_length: Optional[str]) -> Optional[str]:
+    """System instruction for Stage 1 calls; unknown values use the default."""
+    if answer_length not in STAGE1_SYSTEM_PROMPTS:
+        answer_length = DEFAULT_ANSWER_LENGTH
+    return STAGE1_SYSTEM_PROMPTS[answer_length]
+
+
 # Receives stream events (dicts with a "type" key); must not block
 Emit = Callable[[Dict[str, Any]], None]
 
@@ -45,7 +71,8 @@ async def query_member(
     stage: Optional[Any] = None,
     emit: Optional[Emit] = None,
     on_usage: Optional[OnUsage] = None,
-    key_mode: Optional[str] = None
+    key_mode: Optional[str] = None,
+    system: Optional[str] = None
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Query one member (or the chairman / title model) through the provider registry.
@@ -62,6 +89,7 @@ async def query_member(
         on_usage: If set, receives the usage record of every call made,
             including a call cancelled half-way (usage unknown)
         key_mode: Key mode of the run (None = current setting)
+        system: System instruction for the call (None = none)
 
     Returns:
         Tuple of (content or None, short safe error message or None)
@@ -81,7 +109,7 @@ async def query_member(
         provider_name = call_target(member, key_mode)[0]
         try:
             content, usage, error = await collect(
-                provider, model, messages, timeout=timeout, on_delta=on_delta
+                provider, model, messages, system, timeout=timeout, on_delta=on_delta
             )
         except asyncio.CancelledError:
             # The call was made; its usage is unknown
@@ -120,7 +148,8 @@ async def query_members_parallel(
     *,
     stage: Optional[int] = None,
     emit: Optional[Emit] = None,
-    key_mode: Optional[str] = None
+    key_mode: Optional[str] = None,
+    system: Optional[str] = None
 ) -> List[Tuple[Optional[str], Optional[str]]]:
     """
     Query multiple members in parallel.
@@ -134,7 +163,9 @@ async def query_members_parallel(
         List aligned with `members` of (content or None, error or None)
     """
     tasks = [
-        asyncio.create_task(query_member(member, messages, stage=stage, emit=emit, key_mode=key_mode))
+        asyncio.create_task(query_member(
+            member, messages, stage=stage, emit=emit, key_mode=key_mode, system=system
+        ))
         for member in members
     ]
     if not tasks:
@@ -225,7 +256,8 @@ async def stage1_collect_responses(
     *,
     history: Optional[List[Dict[str, str]]] = None,
     emit: Optional[Emit] = None,
-    key_mode: Optional[str] = None
+    key_mode: Optional[str] = None,
+    answer_length: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
     Stage 1: Collect individual responses from all council members.
@@ -236,6 +268,8 @@ async def stage1_collect_responses(
         history: Earlier exchanges of the conversation (see build_history)
         emit: Receives member_* events with stage 1
         key_mode: Key mode of the run (None = current setting)
+        answer_length: "off", "normal" or "tight" (None = default); selects
+            the system instruction (see stage1_system_prompt)
 
     Returns:
         List aligned with `members` of dicts with 'member_id', 'content'
@@ -247,7 +281,10 @@ async def stage1_collect_responses(
     messages = list(history or []) + [{"role": "user", "content": user_query}]
 
     # Query all members in parallel (one independent call per member)
-    responses = await query_members_parallel(members, messages, stage=1, emit=emit, key_mode=key_mode)
+    responses = await query_members_parallel(
+        members, messages, stage=1, emit=emit, key_mode=key_mode,
+        system=stage1_system_prompt(answer_length)
+    )
 
     # Format results
     stage1_results = []
@@ -327,7 +364,7 @@ Here are the responses from different models (anonymized):
 {responses_text}
 
 Your task:
-1. First, evaluate each response individually. For each response, explain what it does well and what it does poorly.
+1. First, evaluate each response individually in 1-3 sentences: its main strength, its main flaw, and any factual error. Judge correctness and usefulness; do not reward length or style.
 2. Then, at the very end of your response, provide a final ranking.
 
 IMPORTANT: Your final ranking MUST be formatted EXACTLY as follows:
@@ -427,7 +464,9 @@ async def stage3_synthesize_final(
     *,
     history: Optional[List[Dict[str, str]]] = None,
     emit: Optional[Emit] = None,
-    key_mode: Optional[str] = None
+    key_mode: Optional[str] = None,
+    label_to_member: Optional[Dict[str, str]] = None,
+    aggregate_rankings: Optional[List[Dict[str, Any]]] = None
 ) -> Dict[str, Any]:
     """
     Stage 3: Chairman synthesizes final response.
@@ -441,6 +480,11 @@ async def stage3_synthesize_final(
         history: Earlier exchanges, sent before the chairman prompt
         emit: Receives member_* events with stage 3 and member_id "chairman"
         key_mode: Key mode of the run (None = current setting)
+        label_to_member: Stage 2 mapping like {"A": "m2"}; when given, answers
+            are shown as "Response A (label)" in letter order (chairman only;
+            Stage 2 rankers never see it)
+        aggregate_rankings: Result of calculate_aggregate_rankings (computed
+            from stage2_results when omitted and a mapping is given)
 
     Returns:
         Dict with 'member_id' ("chairman"), 'content' and 'error' keys
@@ -456,15 +500,47 @@ async def stage3_synthesize_final(
         return member["label"] if member else member_id
 
     # Build comprehensive context for chairman (successful entries only)
-    stage1_text = "\n\n".join([
-        f"Model: {label_of(result['member_id'])}\nResponse: {result['content']}"
-        for result in stage1_results if _is_success(result)
-    ])
+    successful = [result for result in stage1_results if _is_success(result)]
+    content_by_member = {result['member_id']: result['content'] for result in successful}
+    label_to_member = label_to_member or {}
+    # Lettered format only when the Stage 2 mapping covers exactly the answers
+    lettered = bool(label_to_member) and sorted(label_to_member.values()) == sorted(content_by_member)
+
+    if lettered:
+        # Answers in letter order, so the chairman can read "Response A" in evaluations
+        letters = sorted(label_to_member)
+        stage1_text = "\n\n".join([
+            f"Response {letter} ({label_of(label_to_member[letter])}):\n"
+            f"{content_by_member[label_to_member[letter]]}"
+            for letter in letters
+        ])
+    else:
+        stage1_text = "\n\n".join([
+            f"Model: {label_of(result['member_id'])}\nResponse: {result['content']}"
+            for result in successful
+        ])
 
     stage2_text = "\n\n".join([
         f"Model: {label_of(result['member_id'])}\nRanking: {result['content']}"
         for result in stage2_results if _is_success(result)
     ])
+
+    if lettered:
+        if aggregate_rankings is None:
+            aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_member)
+        letter_of = {member_id: letter for letter, member_id in label_to_member.items()}
+        aggregate_lines = [
+            f"{position}. Response {letter_of[entry['member_id']]} ({label_of(entry['member_id'])})"
+            f" - avg position {entry['avg_position']:g}, {entry['votes']} "
+            f"{'vote' if entry['votes'] == 1 else 'votes'}"
+            for position, entry in enumerate(aggregate_rankings, start=1)
+            if entry['member_id'] in letter_of
+        ]
+        if aggregate_lines:
+            stage2_text = (
+                "Aggregate peer ranking (best first):\n" + "\n".join(aggregate_lines)
+                + ("\n\n" + stage2_text if stage2_text else "")
+            )
 
     chairman_prompt = f"""You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
 
@@ -480,6 +556,8 @@ Your task as Chairman is to synthesize all of this information into a single, co
 - The individual responses and their insights
 - The peer rankings and what they reveal about response quality
 - Any patterns of agreement or disagreement
+
+Write the final answer for the user directly; no preamble about the council process unless it matters. Answer in the language of the question.
 
 Provide a clear, well-reasoned final answer that represents the council's collective wisdom:"""
 
