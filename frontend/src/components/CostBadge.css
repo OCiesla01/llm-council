@@ -1,0 +1,65 @@
+.cost-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #666);
+  background: var(--badge-bg, #eef1f5);
+  white-space: nowrap;
+  cursor: help;
+}
+
+.cost-badge.is-unknown {
+  color: var(--warn, #a15c00);
+}
+
+.message-cost {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border, #e0e0e0);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-muted, #666);
+}
+
+.message-cost-total {
+  font-weight: 600;
+  color: var(--text, #333);
+}
+
+.message-cost-breakdown {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.message-cost-breakdown .cost-badge {
+  margin-left: 2px;
+}
+
+.conversation-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--border, #e0e0e0);
+  font-size: 14px;
+}
+
+.conversation-header-title {
+  font-weight: 600;
+  color: var(--text, #333);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-header .cost-badge {
+  font-size: 12px;
+}

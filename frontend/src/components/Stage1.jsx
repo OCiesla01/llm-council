@@ -2,9 +2,11 @@ import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { describeEntry, entryStatus } from '../council';
 import StatusDot from './StatusDot';
+import CostBadge from './CostBadge';
+import { forMember, forStage } from '../costs';
 import './Stage1.css';
 
-export default function Stage1({ responses, council, showTitle = true }) {
+export default function Stage1({ responses, council, usage, showTitle = true }) {
   const [activeTab, setActiveTab] = useState(null); // selected member_id
 
   if (!responses || responses.length === 0) {
@@ -19,17 +21,23 @@ export default function Stage1({ responses, council, showTitle = true }) {
 
   return (
     <div className="stage stage1">
-      {showTitle && <h3 className="stage-title">Stage 1: Individual Responses</h3>}
+      {showTitle && (
+        <h3 className="stage-title">
+          Stage 1: Individual Responses
+          <CostBadge records={forStage(usage, 1)} />
+        </h3>
+      )}
 
       <div className="tabs">
         {items.map((item, i) => (
           <button
-            key={i}
+            key={responses[i].member_id ?? i}
             className={`tab ${index === i ? 'active' : ''}`}
             onClick={() => setActiveTab(responses[i].member_id ?? i)}
           >
             <StatusDot status={entryStatus(responses[i])} />
             {item.label}
+            <CostBadge records={forMember(usage, 1, responses[i].member_id)} />
           </button>
         ))}
       </div>

@@ -21,6 +21,16 @@ ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2026-10-21"
 
 
+def _to_usage(raw: Dict[str, Any]) -> Usage:
+    """Build Usage from Anthropic usage fields (the API reports no cost)."""
+    return Usage(
+        input_tokens=int(raw.get("input_tokens") or 0),
+        output_tokens=int(raw.get("output_tokens") or 0),
+        cost=None,
+        raw=raw,
+    )
+
+
 class AnthropicProvider:
     """Messages API: system prompt is top-level and max_tokens is required."""
 
@@ -109,17 +119,17 @@ class AnthropicProvider:
                             elif kind == "message_stop":
                                 break
                             elif kind == "error":
+                                # Usage seen so far still counts towards the cost
+                                if usage_raw:
+                                    yield _to_usage(usage_raw)
                                 yield ProviderError(short_api_error(event.get("error")))
                                 return
                             # ping and unknown event types are ignored
         except Exception as e:
+            if usage_raw:
+                yield _to_usage(usage_raw)
             yield ProviderError(safe_error_message(e))
             return
 
         if usage_raw:
-            yield Usage(
-                input_tokens=int(usage_raw.get("input_tokens") or 0),
-                output_tokens=int(usage_raw.get("output_tokens") or 0),
-                cost=None,
-                raw=usage_raw,
-            )
+            yield _to_usage(usage_raw)

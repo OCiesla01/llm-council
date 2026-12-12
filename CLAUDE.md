@@ -26,7 +26,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `PROVIDERS`: table of 8 providers `{env, base_url, send_include_usage}`: `openrouter`, `openai`, `anthropic`, `google`, `xai`, `deepseek`, `zai`, `moonshot`. `env` is the variable holding the key; `anthropic` has no base URL (native Messages API). `send_include_usage` is off for openrouter (always reports usage) and zai (support unverified).
 - `get_api_key(provider)`: key from the environment, or None if unset/empty
 - Member `provider` is the vendor derived from the OpenRouter prefix (`OPENROUTER_PREFIX_TO_PROVIDER`, e.g. `x-ai` -> `xai`, `z-ai` -> `zai`, `moonshotai` -> `moonshot`); member `model` is always the OpenRouter id
-- `DIRECT_MODEL_IDS` + `direct_model_id()`: model id for the vendor's own API; overrides for ids that differ from the part after "/" (e.g. `anthropic/claude-opus-5.5` -> `claude-opus-5-5`). These move to `data/models.json` in stage 4. Unverified ids are confirmed by the user's live check.
+- `direct_model_id()` (delegates to `direct_models.py`): model id for the vendor's own API, from `data/models.json` by OpenRouter id; otherwise the part after "/". Overrides live in `data/models.json`, not in code (e.g. `anthropic/claude-opus-5.5` -> `claude-opus-5-5`). Unverified ids are confirmed by the user's live check.
 - Timeouts: `DEFAULT_TIMEOUT` (120 s) and `MODEL_TIMEOUTS` (keyed by OpenRouter id), via `model_timeout()`
 - `ANTHROPIC_MAX_TOKENS` (required by the Messages API) and `ANTHROPIC_MAX_TOKENS_BY_MODEL` (keyed by direct id)
 - `CHAIRMAN` uses provider `anthropic`
@@ -69,7 +69,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `start()` starts the task (once) and registers it in `ACTIVE_RUNS` (strong refs by conversation id). `stop()` cancels it (idempotent; no-op after finalizing). `wait_closed()` waits until the message is saved and the stream ended.
 - `RunStreamResponse` (a `StreamingResponse`): `__call__` starts the run, sends, and in `finally` calls `stop()` and then `wait_closed()` under `anyio.move_on_after(CLOSE_TIMEOUT, shield=True)` (10 s). **Why this shape:** Stop is detected through Starlette 0.50's task-group disconnect branch, which relies on ASGI spec 2.3. If an uvicorn upgrade reports spec 2.4, Stop detection may break: re-test Stop after any uvicorn upgrade.
 - A new question in a conversation with a running run stops that run first and waits up to `CLOSE_TIMEOUT`.
-- Title: generated in its own task while the conversation title is still `DEFAULT_TITLE`; `title_complete` is emitted and the title is written in `_finalize` before the message is saved.
+- Title: generated in its own task while the conversation title is still `DEFAULT_TITLE`; `title_complete` is emitted, and `_finalize` writes the title in its own try so a failure never blocks saving the answer.
+- Usage: `_usage_records()` gives one record per call made (stages 1-3 and the title); a call still in flight at Stop gets an `unknown` record. `_finalize` prices records without cost (`_estimate_costs`), then saves; the terminal `complete` and `error` events carry the saved `usage`.
 - Stage 2 is skipped under 2 successful answers (`stage2_complete` with `metadata.skipped: true`; no `stage2_start`).
 
 **`storage.py`**
@@ -78,23 +79,43 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `_lock` (RLock) wraps every read-modify-write (calls come from worker threads via `asyncio.to_thread`)
 - `_write_json`: temp file in the same directory, then `os.replace`, retried 3 times on PermissionError (Windows antivirus/indexer)
 - `add_user_message` runs when the request arrives, so the question is saved before the answer
-- Assistant messages, keys in stored order: `role, status ("complete"|"cancelled"|"error"), error, council, stage1, stage2, stage2_skipped, stage3, label_to_member, aggregate_rankings` (`build_assistant_message`)
+- Assistant messages, keys in stored order: `role, status ("complete"|"cancelled"|"error"), error, council, stage1, stage2, stage2_skipped, stage3, label_to_member, aggregate_rankings, usage, created_at` (`build_assistant_message`)
 - `council` is the snapshot used for that message: `{members, chairman}`. Metadata is persisted, so it is visible after a page refresh.
+- `usage`: usage records of every call made for the message, including the title call; `created_at`: timezone-aware local ISO time of the save
 - `with_missing_answers(messages, run_active)`: used by GET conversation; a question with no saved answer (backend stopped) gets a crash placeholder (status error). The file is not changed. The last question is left alone while its run is active.
+- `usage_summary(month)`: sums `cost_usd` of known costs in one local month across all conversations, plus call and unknown-call counts. A message counts in its `created_at` month (conversation `created_at` for older messages).
+
+**`pricing.py`** - cost of calls (stage 4)
+- Usage record per call: `{member_id, stage (1|2|3|"title"), provider (actually called), model (id sent), input_tokens, output_tokens, cost_usd, cost_source}`. `cost_source` is `provider` (cost reported by the API), `estimated` (tokens x price) or `unknown` (tokens and cost null). Built by `usage_record()`; a cancelled or failed call without usage is `unknown`.
+- Price priority in `price_call()`: 1) API-reported cost; 2) tokens x `data/models.json` price, direct mode only; 3) tokens x OpenRouter catalog price of the OpenRouter id; 4) unknown. Nothing is rounded.
+- OpenRouter catalog: public `/api/v1/models` (no key), cached in `data/openrouter_models.json` for 24 h. `prefetch_catalog()` starts at run start only when a price may be needed (OpenRouter mode, or a direct member without a price). Saving waits at most `CATALOG_WAIT` (3 s); a cancelled run does not wait. A failed fetch is not retried for 5 min and never raises.
+- `reprice()` fills records that have tokens but no cost, at save time.
+
+**`direct_models.py`** - `data/models.json`: `{prices_updated, models[{provider, id, openrouter_id, name, input_usd_per_mtok, output_usd_per_mtok}]}`
+- Created on startup as a copy of the committed seed `backend/models.default.json`, which has ids and researched prices (official pages, 2026-12-12); the user's edits go in the git-ignored data file
+- Prices are USD per million tokens, one flat price per model (no peak or long-context tiers). `null` means no price, so the call falls back to the catalog or is unknown
+- Re-read when the file's mtime or size changes; an invalid file falls back to the seed with a warning
+
+**`settings.py`** / **`exchange_rate.py`**
+- `data/settings.json` is minimal in stage 4 (`exchange_rate` only). `update_settings()` merges top-level keys and keeps unknown keys; an unreadable file is never overwritten. Stage 5 extends it.
+- USD/PLN: NBP table A (`api.nbp.pl`, no key), fetched in the background at startup and on refresh; the last rate is saved in settings. A failed refresh keeps the saved rate with `stale: true` and a short error; never raises.
 
 **`main.py`**
 - FastAPI app with CORS enabled only for http://localhost:5173
 - GET `/api/providers/status`: `{key_mode, providers: [{provider, key_set}]}`; reports whether a key is set, never the value
+- GET `/api/exchange-rate` and POST `/api/exchange-rate/refresh`: NBP rate `{base, quote, rate, effective_date, fetched_at, stale, source, error?}`
+- GET `/api/usage/summary`: `{month, cost_usd, calls, unknown_calls, estimated}` for the current local month
+- Startup (lifespan): `data/models.json` is created from the seed if missing; the NBP rate and, in direct mode, the catalog cache are fetched in the background (startup does not wait)
 - Streaming endpoint only: POST `/api/conversations/{id}/message/stream` (SSE, returns a `RunStreamResponse`). The old non-streaming endpoint was removed.
 - SSE frames: `data: {json}\n\n`. Event `type` values, in order:
   - `stage1_start` (`metadata.council`)
-  - `member_delta` (`stage`, `member_id`, `text`), `member_complete` (`stage`, `member_id`, `usage` {input_tokens, output_tokens, cost}), `member_error` (`stage`, `member_id`, `message`); `stage` 1, 2 or 3; chairman `member_id` is `chairman`
+  - `member_delta` (`stage`, `member_id`, `text`), `member_complete` (`stage`, `member_id`, `usage` = the usage record), `member_error` (`stage`, `member_id`, `message`, `usage` or null); `stage` 1, 2 or 3; chairman `member_id` is `chairman`
   - `stage1_complete` (`data`, `metadata.council`)
   - `stage2_start` (`metadata.label_to_member`)
   - `stage2_complete` (`data`, `metadata` {`label_to_member`, `aggregate_rankings`, `skipped`})
   - `stage3_start`, `stage3_complete` (`data`)
-  - `title_complete` (`data.title`)
-  - `complete` (`status`) or `error` (`message`): terminal events; none after a cancel
+  - `title_complete` (`data.title`, `usage` record or null)
+  - `complete` (`status`, `usage` = saved list) or `error` (`message`, `usage`): terminal events; none after a cancel
 - Storage calls run via `asyncio.to_thread` so file I/O does not block the event loop
 
 ### Frontend Structure (`frontend/src/`)
@@ -143,6 +164,12 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 **`components/Stage3.jsx`**
 - Final synthesized answer from chairman
 - Green-tinted background (#f0fff0) to highlight conclusion
+
+**Costs (stage 4)**
+- `costs.js`: `sum()`, `format()`, `describeSum()`, `conversationUsage()`; `CurrencyContext` gives `{currency, rate}` to the badges. All stored amounts are USD; PLN = USD x rate, display only
+- Display rules: amounts under 0.01 show 4 decimals, others 2; `~` = contains estimated costs; `≥` = some calls have unknown cost (partial total); `?` = no call has a known cost. Tooltips explain the marks
+- `components/CostBadge.jsx` (one total) and `MessageCost.jsx` (message total, per-stage breakdown for Stage 1, 2, 3 and Title, tokens); conversation totals use `conversationUsage()`
+- `components/TopBar.jsx`: USD/PLN toggle (localStorage `CURRENCY_KEY` until stage 5 moves it to settings; PLN falls back to USD with a note when there is no rate), the NBP rate with its date (always shown), refresh button (`POST /api/exchange-rate/refresh`), "This month" total from `/api/usage/summary`
 
 **Styling (`*.css`)**
 - Light mode theme (not dark mode)
@@ -196,7 +223,7 @@ All backend modules use relative imports (e.g., `from .config import ...`) not a
 All ReactMarkdown components must be wrapped in `<div className="markdown-content">` for proper spacing. This class is defined globally in `index.css`.
 
 ### Model Configuration
-Council members and chairman are hardcoded in `backend/config.py`. The chairman can be the same model as a council member. The current chairman is `anthropic/claude-opus-5.5`. Members are OpenRouter ids; direct mode maps them to vendor ids via `DIRECT_MODEL_IDS` (until stage 4).
+Council members and chairman are hardcoded in `backend/config.py`. The chairman can be the same model as a council member. The current chairman is `anthropic/claude-opus-5.5`. Members are OpenRouter ids; direct mode maps them to vendor ids and prices via `data/models.json` (seeded from `backend/models.default.json`).
 
 ### Keys and Environment Setup
 - Keys live in `.env` at the repo root (git-ignored; `.env.*` is ignored except `.env.example`). Never commit `.env`.
@@ -211,10 +238,11 @@ Council members and chairman are hardcoded in `backend/config.py`. The chairman 
 2. **CORS Issues**: Frontend must match allowed origins in `main.py` CORS middleware
 3. **Ranking Parse Failures**: If models don't follow format, fallback regex extracts any "Response X" patterns in order
 4. **Old Conversations**: Conversations saved before stage 1 lack `council` and `label_to_member`; `council.js` falls back to the legacy shape. Messages without `status` count as complete.
-5. **Direct-mode model ids**: Not all vendor ids match the OpenRouter id suffix; add an override to `DIRECT_MODEL_IDS` when a call fails with a model-not-found error
+5. **Direct-mode model ids**: Not all vendor ids match the OpenRouter id suffix; set the `id` in `data/models.json` when a call fails with a model-not-found error (the committed seed is not the place for it)
 6. **Hooks**: `.claude/settings.json` calls Python 3.13 by its full path because `python` is not on PATH. The `tests_gate` hook calls `uv`, which is only on PATH after the Claude app restarts.
 7. **Stop and uvicorn**: see the `RunStreamResponse` note in `run.py`; a uvicorn upgrade needs a Stop check
-8. **Stop and billing**: Stop does not stop billing for every provider, and the usage of cancelled calls is not recorded yet (stage 4)
+8. **Stop and billing**: Stop does not stop billing for every provider. A cancelled call is recorded with `unknown` usage (its tokens may still have been billed)
+9. **Missing prices**: in direct mode a model without a `data/models.json` price falls back to the catalog, then to unknown. The committed seed has prices for the current council; a model with a `null` price in `data/models.json` has none
 
 ## Future Enhancement Ideas
 
@@ -226,7 +254,8 @@ Council members and chairman are hardcoded in `backend/config.py`. The chairman 
 
 ## Testing Notes
 
-Tests live in `tests/` (110 tests). Run `uv run pytest -q` from the repo root. Tests use mocks only (mock streams, `httpx.MockTransport` for adapters, no network); never add tests that call real providers.
+Tests live in `tests/` (174 tests). Run `uv run pytest -q` from the repo root. Tests use mocks only (mock streams, `httpx.MockTransport` for adapters, no network); never add tests that call real providers.
+- `tests/conftest.py` (autouse): data paths (conversations, settings, models, catalog cache) point at `tmp_path`, `KEY_MODE` is forced to openrouter, and every real httpx transport raises. The pricing and NBP modules take a `_transport` for mocks.
 
 ## Data Flow Summary
 
@@ -243,7 +272,7 @@ Aggregate Rankings Calculation → [sorted by avg position]
     ↓
 Stage 3: Chairman synthesis (streamed, with history and full context)
     ↓
-Title (if still default) → saved assistant message (complete | cancelled | error)
+Title (if still default) → usage records priced (pricing.py) → saved assistant message (complete | cancelled | error)
     ↓
 SSE events: stage_* and member_* events, then complete | error
     ↓

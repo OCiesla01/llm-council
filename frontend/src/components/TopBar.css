@@ -1,0 +1,94 @@
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 24px;
+  border-bottom: 1px solid var(--border, #e0e0e0);
+  background: var(--bg-subtle, #fafafa);
+  font-size: 13px;
+  color: var(--text-muted, #666);
+}
+
+.topbar {
+  flex-wrap: wrap;
+}
+
+.topbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.topbar-month {
+  white-space: nowrap;
+}
+
+.topbar-rate {
+  font-variant-numeric: tabular-nums;
+}
+
+.topbar-rate.is-stale,
+.topbar-rate.is-missing {
+  color: var(--warn, #a15c00);
+}
+
+.currency-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border, #d0d0d0);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.currency-toggle button {
+  border: 0;
+  padding: 2px 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.currency-toggle button.active {
+  background: var(--accent, #4a90e2);
+  color: #fff;
+}
+
+.rate-refresh {
+  min-width: 26px;
+  height: 24px;
+  border: 1px solid var(--border, #d0d0d0);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rate-refresh:disabled {
+  cursor: default;
+}
+
+.spinner.small {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+  margin: 0;
+}
+
+.topbar-note {
+  font-size: 12px;
+}
+
+.topbar-note.is-warn {
+  color: var(--warn, #a15c00);
+}
+
+.topbar-month strong {
+  color: var(--text, #333);
+  font-variant-numeric: tabular-nums;
+}

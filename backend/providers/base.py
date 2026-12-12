@@ -37,7 +37,8 @@ class Provider(Protocol):
     Common interface of all adapters.
 
     `stream` is an async generator: it yields Delta fragments, at most one
-    Usage at the end, and a ProviderError (after which it stops). It never
+    Usage at the end, and a ProviderError (after which it stops). Usage seen
+    before an error is yielded just before the ProviderError. It never
     raises for provider or network failures.
     """
 

@@ -95,6 +95,9 @@ class OpenAICompatProvider:
 
                             # Mid-stream error (e.g. OpenRouter after HTTP 200)
                             if chunk.get("error"):
+                                # Usage seen so far still counts towards the cost
+                                if usage_raw is not None:
+                                    yield _to_usage(usage_raw)
                                 yield ProviderError(short_api_error(chunk["error"]))
                                 return
 
@@ -112,6 +115,8 @@ class OpenAICompatProvider:
                                 if isinstance(text, str) and text:
                                     yield Delta(text)
         except Exception as e:
+            if usage_raw is not None:
+                yield _to_usage(usage_raw)
             yield ProviderError(safe_error_message(e))
             return
 

@@ -3,17 +3,37 @@
 import asyncio
 import json
 import random
+from datetime import datetime
 
+import httpx
 import pytest
 
-from backend import council, run as run_module, storage
+from backend import config, council, direct_models, pricing, run as run_module, storage
 from backend.config import build_members
-from backend.providers import Delta, ProviderError, Usage
+from backend.providers import Delta, ProviderError, Usage, call_target
 from backend.run import ACTIVE_RUNS, CouncilRun
 
 MEMBERS = build_members(["p/a", "p/b", "p/c"])
 CHAIRMAN = {"provider": "p", "model": "p/chair", "label": "chair"}
-USAGE = {"input_tokens": 3, "output_tokens": 5, "cost": 0.01}
+MODEL_OF = {**{m["id"]: m["model"] for m in MEMBERS}, "chairman": CHAIRMAN["model"]}
+
+
+def record(member_id, stage, model=None, tokens=(3, 5), cost=0.01, source="provider"):
+    """Expected usage record (fake provider: 3 in, 5 out, cost 0.01 reported)."""
+    return {
+        "member_id": member_id,
+        "stage": stage,
+        "provider": "openrouter",
+        "model": model or MODEL_OF[member_id],
+        "input_tokens": tokens[0],
+        "output_tokens": tokens[1],
+        "cost_usd": cost,
+        "cost_source": source,
+    }
+
+
+def unknown(member_id, stage, model=None):
+    return record(member_id, stage, model, tokens=(None, None), cost=None, source="unknown")
 
 
 def kind_of(messages):
@@ -36,9 +56,10 @@ class Fakes:
     hang: {(kind, model)} -> one fragment, then waits forever (until cancelled)
     """
 
-    def __init__(self, fail=(), hang=()):
+    def __init__(self, fail=(), hang=(), cost=0.01):
         self.fail = set(fail)
         self.hang = set(hang)
+        self.cost = cost
         self.calls = []
         self.opened = []
         self.closed = []
@@ -81,7 +102,7 @@ class FakeProvider:
                 await asyncio.Event().wait()
             await asyncio.sleep(0)
             yield Delta(text[half:])
-            yield Usage(3, 5, cost=0.01, raw={"secret_raw": True})
+            yield Usage(3, 5, cost=fakes.cost, raw={"secret_raw": True})
         finally:
             fakes.closed.append(key)
 
@@ -308,7 +329,9 @@ def test_event_order_and_member_events(env):
 
     assert types[0] == "stage1_start"
     assert types[-1] == "complete"
-    assert events[-1] == {"type": "complete", "status": "complete"}
+    # The terminal event carries the saved usage
+    assert events[-1] == {"type": "complete", "status": "complete", "usage": saves[0]["usage"]}
+    assert len(events[-1]["usage"]) == 3 + 3 + 1 + 1
     assert types.count("title_complete") == 1
     assert events[types.index("title_complete")]["data"] == {"title": "Test Title"}
 
@@ -337,8 +360,10 @@ def test_event_order_and_member_events(env):
 
     completes = [e for e in events if e["type"] == "member_complete"]
     assert len(completes) == 3 + 3 + 1
-    # Usage carries tokens and cost only, never the raw provider object
-    assert all(e["usage"] == USAGE for e in completes)
+    # Usage is the record (tokens and cost), never the raw provider object
+    assert all(e["usage"] == record(e["member_id"], e["stage"]) for e in completes)
+    title_event = events[types.index("title_complete")]
+    assert title_event["usage"] == record("title", "title", council.TITLE_MODEL["model"])
 
     by_type = {e["type"]: e for e in events}
     assert by_type["stage1_start"]["metadata"] == {"council": {"members": MEMBERS, "chairman": CHAIRMAN}}
@@ -354,9 +379,16 @@ def test_event_order_and_member_events(env):
     message = conversation["messages"][1]
     assert list(message) == [
         "role", "status", "error", "council", "stage1", "stage2", "stage2_skipped",
-        "stage3", "label_to_member", "aggregate_rankings",
+        "stage3", "label_to_member", "aggregate_rankings", "usage", "created_at",
     ]
     assert message["status"] == "complete"
+    # Every call, in stage and council order, then the title
+    assert message["usage"] == (
+        [record(m, 1) for m in ("m1", "m2", "m3")]
+        + [record(m, 2) for m in ("m1", "m2", "m3")]
+        + [record("chairman", 3), record("title", "title", council.TITLE_MODEL["model"])]
+    )
+    assert datetime.fromisoformat(message["created_at"]).tzinfo is not None
     assert message["stage1"] == by_type["stage1_complete"]["data"]
     assert message["stage2"] == by_type["stage2_complete"]["data"]
     assert message["aggregate_rankings"] == by_type["stage2_complete"]["metadata"]["aggregate_rankings"]
@@ -372,7 +404,11 @@ def test_member_error_event(env):
     assert errors == [{
         "type": "member_error", "stage": 1, "member_id": "m2",
         "message": "HTTP 500 Internal Server Error",
+        "usage": unknown("m2", 1),
     }]
+    # The failed call is still recorded (usage unknown)
+    assert [r["member_id"] for r in saves[0]["usage"] if r["stage"] == 1] == ["m1", "m2", "m3"]
+    assert saves[0]["usage"][1] == unknown("m2", 1)
     # The failed member neither ranks nor is ranked
     assert [e["member_id"] for e in saves[0]["stage2"]] == ["m1", "m3"]
     assert sorted(saves[0]["label_to_member"].values()) == ["m1", "m3"]
@@ -423,8 +459,8 @@ def test_internal_error_saves_error_message(env, monkeypatch):
 
     monkeypatch.setattr(council, "calculate_aggregate_rankings", broken)
     run, events = run_to_end()
-    assert events[-1] == {"type": "error", "message": "Internal error: KeyError"}
     message = saves[0]
+    assert events[-1] == {"type": "error", "message": "Internal error: KeyError", "usage": message["usage"]}
     assert message["status"] == "error"
     assert message["error"] == "Internal error: KeyError"
     assert message["stage3"] == {"member_id": "chairman", "content": None, "error": "Internal error: KeyError"}
@@ -433,7 +469,7 @@ def test_internal_error_saves_error_message(env, monkeypatch):
 
 KEY_ORDER = [
     "role", "status", "error", "council", "stage1", "stage2", "stage2_skipped",
-    "stage3", "label_to_member", "aggregate_rankings",
+    "stage3", "label_to_member", "aggregate_rankings", "usage", "created_at",
 ]
 
 
@@ -447,14 +483,16 @@ def test_build_message_failure_saves_fallback_error(env, monkeypatch):
 
     monkeypatch.setattr(CouncilRun, "_build_message", broken)
     run, events = run_to_end()
-    assert events[-1] == {"type": "error", "message": "Internal error: RuntimeError"}
     assert len(saves) == 1
     message = saves[0]
+    assert events[-1] == {"type": "error", "message": "Internal error: RuntimeError", "usage": message["usage"]}
     assert list(message) == KEY_ORDER
     assert message["status"] == "error"
     assert message["error"] == "Internal error: RuntimeError"
     assert message["council"] == {"members": MEMBERS, "chairman": CHAIRMAN}
     assert message["stage3"] == {"member_id": "chairman", "content": None, "error": "Internal error: RuntimeError"}
+    # What is known about the calls is kept
+    assert len(message["usage"]) == 3 + 3 + 1
     assert saved_messages()[-1] == message
     assert run.phase == "closed" and "c1" not in ACTIVE_RUNS
     # The task ends normally: no unretrieved exception
@@ -581,6 +619,8 @@ def test_with_missing_answers_repairs_on_read():
         "stage3": None,
         "label_to_member": {},
         "aggregate_rankings": [],
+        "usage": [],
+        "created_at": None,
     }
     messages = [q1, a1, q2, q3]
     assert storage.with_missing_answers(messages, run_active=False) == [q1, a1, q2, placeholder, q3, placeholder]
@@ -622,9 +662,11 @@ def test_title_generated_while_title_is_default(env, client):
     # ... so the next message tries again
     fakes.fail.clear()
     events = _post(client, conv["id"], "second")
-    assert [e for e in events if e["type"] == "title_complete"] == [
-        {"type": "title_complete", "data": {"title": "Test Title"}}
-    ]
+    assert [e for e in events if e["type"] == "title_complete"] == [{
+        "type": "title_complete",
+        "data": {"title": "Test Title"},
+        "usage": record("title", "title", council.TITLE_MODEL["model"]),
+    }]
     assert storage.get_conversation(conv["id"])["title"] == "Test Title"
 
     # Once set, no more title calls
@@ -815,3 +857,271 @@ def test_relay_batches_frames_and_ends_on_sentinel():
         'data: {"type": "stage1_start", "metadata": {}}\n\n'
         'data: {"type": "stage3_start"}\n\n'
     ]
+
+
+# --- usage records ---
+
+def test_usage_of_cancelled_and_failed_calls(env):
+    install, saves = env
+    install(fail={("answer", "p/b")}, hang={("answer", "p/a")})
+    new_conversation()
+
+    def ready(seen):
+        return (
+            has(seen, "member_delta", 1, "m1")
+            and has(seen, "member_error", 1, "m2")
+            and has(seen, "member_complete", 1, "m3")
+        )
+
+    run_until(ready)
+    # In flight at Stop and failed calls: recorded with unknown usage
+    assert saves[0]["usage"] == [unknown("m1", 1), unknown("m2", 1), record("m3", 1)]
+
+
+def test_usage_when_stopped_in_stage3(env):
+    install, saves = env
+    install(hang={("chair", "p/chair")})
+    new_conversation()
+    run_until(lambda seen: has(seen, "member_delta", 3, "chairman"))
+    usage = saves[0]["usage"]
+    assert len(usage) == 3 + 3 + 1
+    assert usage[-1] == unknown("chairman", 3)
+    assert all(r["cost_source"] == "provider" for r in usage[:-1])
+
+
+def test_usage_empty_when_no_call_was_made(env):
+    install, saves = env
+    install()
+    new_conversation()
+
+    async def go():
+        run = make_run()
+        run.start()
+        run.stop()
+        await asyncio.wait_for(run.wait_closed(), 5)
+
+    asyncio.run(go())
+    assert saves[0]["usage"] == []
+
+
+def test_cancelled_title_call_is_recorded(env):
+    install, saves = env
+    title_model = council.TITLE_MODEL["model"]
+    install(hang={("title", title_model), ("rank", "p/a")})
+    new_conversation()
+    run_until(lambda seen: has(seen, "member_delta", 2, "m1"), generate_title=True)
+    usage = saves[0]["usage"]
+    assert usage[-1] == unknown("title", "title", title_model)
+    assert unknown("m1", 2) in usage
+
+
+def test_failed_title_call_is_recorded_and_sent(env):
+    install, saves = env
+    title_model = council.TITLE_MODEL["model"]
+    install(fail={("title", title_model)})
+    new_conversation()
+    run, events = run_to_end(generate_title=True)
+    title_event = next(e for e in events if e["type"] == "title_complete")
+    assert title_event["data"] == {"title": "New Conversation"}
+    assert title_event["usage"] == unknown("title", "title", title_model)
+    assert saves[0]["usage"][-1] == unknown("title", "title", title_model)
+
+
+def test_no_title_record_without_title_call(env):
+    install, saves = env
+    install()
+    new_conversation()
+    run_to_end()
+    assert "title" not in [r["member_id"] for r in saves[0]["usage"]]
+
+
+def _catalog_transport(calls):
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"data": [
+            {"id": m["model"], "pricing": {"prompt": "0.000001", "completion": "0.000002"}}
+            for m in MEMBERS
+        ] + [{"id": "p/chair", "pricing": {"prompt": "0.00001", "completion": "0.00003"}}]})
+    return httpx.MockTransport(handler)
+
+
+def test_finalizer_estimates_costs_from_catalog(env, monkeypatch):
+    install, saves = env
+    install(cost=None)
+    calls = []
+    monkeypatch.setattr(pricing, "_transport", _catalog_transport(calls))
+    new_conversation()
+    run, events = run_to_end()
+
+    # The catalog is prefetched when the run starts (one fetch for all calls)
+    completes = [e for e in events if e["type"] == "member_complete"]
+    assert all(e["usage"]["input_tokens"] == 3 for e in completes)
+
+    # The saved message is priced from the catalog
+    assert len(calls) == 1
+    usage = saves[0]["usage"]
+    assert all(r["cost_source"] == "estimated" for r in usage)
+    assert usage[0]["cost_usd"] == pytest.approx(3 * 0.000001 + 5 * 0.000002)
+    assert usage[-1]["member_id"] == "chairman"
+    assert usage[-1]["cost_usd"] == pytest.approx(3 * 0.00001 + 5 * 0.00003)
+    assert events[-1] == {"type": "complete", "status": "complete", "usage": usage}
+
+
+def test_finalizer_keeps_unknown_when_catalog_fails(env):
+    install, saves = env
+    install(cost=None)
+    new_conversation()
+    run, events = run_to_end()
+    # conftest's transport refuses every request
+    usage = saves[0]["usage"]
+    assert all(r["cost_source"] == "unknown" and r["cost_usd"] is None for r in usage)
+    assert all(r["input_tokens"] == 3 and r["output_tokens"] == 5 for r in usage)
+    assert events[-1]["type"] == "complete"
+
+
+def test_title_update_failure_still_saves_answer(env, monkeypatch):
+    install, saves = env
+    install()
+    new_conversation()
+
+    def broken(conversation_id, title):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(storage, "update_conversation_title", broken)
+    run, events = run_to_end(generate_title=True)
+    assert run.status == "complete"
+    assert events[-1] == {"type": "complete", "status": "complete", "usage": saves[0]["usage"]}
+    assert len(saves) == 1
+    assert saved_messages()[1]["status"] == "complete"
+    assert storage.get_conversation("c1")["title"] == "New Conversation"
+
+
+# --- catalog prefetch ---
+
+def _slow_catalog_transport(calls, started, release):
+    """Catalog that answers only after `release` is set."""
+    async def handler(request):
+        calls.append(str(request.url))
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={"data": [
+            {"id": m["model"], "pricing": {"prompt": "0.000001", "completion": "0.000002"}}
+            for m in MEMBERS
+        ]})
+    return httpx.MockTransport(handler)
+
+
+def test_catalog_prefetch_starts_with_run_and_stop_does_not_wait(env, monkeypatch):
+    install, saves = env
+    install(cost=None, hang={("answer", "p/a")})
+    new_conversation()
+    calls = []
+    monkeypatch.setattr(run_module, "CATALOG_WAIT", 30.0)
+
+    async def go():
+        started, release = asyncio.Event(), asyncio.Event()
+        monkeypatch.setattr(pricing, "_transport", _slow_catalog_transport(calls, started, release))
+        run = make_run()
+        run.start()
+        # The fetch starts while stage 1 is still running (m1 hangs)
+        await asyncio.wait_for(started.wait(), 5)
+        seen = []
+        while not (has(seen, "member_complete", 1, "m2") and has(seen, "member_complete", 1, "m3")):
+            seen.append(await asyncio.wait_for(run.events.get(), 5))
+        run.stop()
+        # Cancelled: saved without waiting for the catalog
+        await asyncio.wait_for(run.wait_closed(), 1)
+        task = run._catalog_task
+        assert task is not None and not task.done()
+        release.set()
+        await asyncio.wait_for(task, 5)
+        return run, task
+
+    run, task = asyncio.run(go())
+    assert run.status == "cancelled"
+    assert len(saves) == 1 and saves[0]["status"] == "cancelled"
+    # m2 and m3 have tokens but stay unknown (cannot be re-priced later)
+    finished = [r for r in saves[0]["usage"] if r["input_tokens"] is not None]
+    assert [r["member_id"] for r in finished] == ["m2", "m3"]
+    assert all(r["cost_source"] == "unknown" for r in finished)
+    # The shared fetch was not cancelled and loaded the catalog
+    assert not task.cancelled() and task.exception() is None
+    assert len(calls) == 1
+    assert pricing.catalog_price("p/a") is not None
+
+
+def test_finalize_waits_for_catalog_at_most_catalog_wait(env, monkeypatch):
+    install, saves = env
+    install(cost=None)
+    new_conversation()
+    calls = []
+    monkeypatch.setattr(run_module, "CATALOG_WAIT", 0.05)
+
+    async def go():
+        started, release = asyncio.Event(), asyncio.Event()
+        monkeypatch.setattr(pricing, "_transport", _slow_catalog_transport(calls, started, release))
+        run = make_run()
+        run.start()
+        events = await asyncio.wait_for(drain(run), 5)
+        await asyncio.wait_for(run.wait_closed(), 5)
+        task = run._catalog_task
+        # The timeout did not cancel the shared fetch
+        assert not task.done()
+        release.set()
+        await asyncio.wait_for(task, 5)
+        return run, events, task
+
+    run, events, task = asyncio.run(go())
+    assert run.status == "complete"
+    assert len(saves) == 1
+    assert all(r["cost_source"] == "unknown" for r in saves[0]["usage"])
+    assert events[-1] == {"type": "complete", "status": "complete", "usage": saves[0]["usage"]}
+    assert not task.cancelled() and task.exception() is None
+    assert len(calls) == 1
+
+
+def _write_direct_models(entries):
+    import os
+    os.makedirs(os.path.dirname(direct_models.MODELS_PATH), exist_ok=True)
+    with open(direct_models.MODELS_PATH, "w") as f:
+        json.dump({"prices_updated": None, "models": entries}, f)
+
+
+def _priced(model_id, price=1.0):
+    return {"provider": "p", "id": model_id, "openrouter_id": f"p/{model_id}", "name": model_id,
+            "input_usd_per_mtok": price, "output_usd_per_mtok": price}
+
+
+def test_direct_mode_prefetches_only_without_models_json_price(env, monkeypatch):
+    monkeypatch.setattr(config, "KEY_MODE", "direct")
+    _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair")])
+    assert make_run()._needs_catalog() is False
+    # The title model (not listed) needs the catalog
+    assert make_run(generate_title=True)._needs_catalog() is True
+    _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair", None)])
+    assert make_run()._needs_catalog() is True
+    # OpenRouter mode: the catalog is the only fallback, always prefetched
+    monkeypatch.setattr(config, "KEY_MODE", "openrouter")
+    _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair")])
+    assert make_run()._needs_catalog() is True
+
+
+def test_direct_mode_fully_priced_run_never_fetches_catalog(env, monkeypatch):
+    install, saves = env
+    fakes = install(cost=None)
+    # Like the real registry: the direct model id is sent
+    monkeypatch.setattr(
+        council, "get_provider",
+        lambda member, key_mode=None: (FakeProvider(fakes), call_target(member)[1], None),
+    )
+    monkeypatch.setattr(config, "KEY_MODE", "direct")
+    _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair")])
+    calls = []
+    monkeypatch.setattr(pricing, "_transport", _catalog_transport(calls))
+    new_conversation()
+    run, events = run_to_end()
+    assert run._catalog_task is None
+    assert calls == []
+    usage = saves[0]["usage"]
+    assert all(r["cost_source"] == "estimated" for r in usage)
+    assert usage[0]["cost_usd"] == pytest.approx(8 / 1_000_000)

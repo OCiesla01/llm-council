@@ -28,6 +28,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
 
+def local_now_iso() -> str:
+    """Current local time as timezone-aware ISO (assistant message created_at)."""
+    return datetime.now().astimezone().isoformat()
+
+
 def _replace_with_retry(src: str, dst: str):
     """os.replace, retried on PermissionError (runs in a worker thread, so sleep is fine)."""
     for attempt in range(REPLACE_ATTEMPTS):
@@ -187,7 +192,9 @@ def build_assistant_message(
     stage2_skipped: bool,
     stage3: Optional[Dict[str, Any]],
     label_to_member: Dict[str, str],
-    aggregate_rankings: List[Dict[str, Any]]
+    aggregate_rankings: List[Dict[str, Any]],
+    usage: List[Dict[str, Any]],
+    created_at: Optional[str]
 ) -> Dict[str, Any]:
     """
     Assistant message with all 3 stages, keys in the stored order.
@@ -202,6 +209,8 @@ def build_assistant_message(
         stage3: Final synthesized response
         label_to_member: Mapping from anonymous labels to member ids
         aggregate_rankings: Average positions per member
+        usage: Usage records of every call made for this message
+        created_at: Timezone-aware ISO time the message was saved
     """
     return {
         "role": "assistant",
@@ -213,7 +222,9 @@ def build_assistant_message(
         "stage2_skipped": stage2_skipped,
         "stage3": stage3,
         "label_to_member": label_to_member,
-        "aggregate_rankings": aggregate_rankings
+        "aggregate_rankings": aggregate_rankings,
+        "usage": usage,
+        "created_at": created_at
     }
 
 
@@ -246,7 +257,9 @@ def crash_placeholder() -> Dict[str, Any]:
         stage2_skipped=False,
         stage3=None,
         label_to_member={},
-        aggregate_rankings=[]
+        aggregate_rankings=[],
+        usage=[],
+        created_at=None
     )
 
 
@@ -292,3 +305,75 @@ def update_conversation_title(conversation_id: str, title: str):
 
         conversation["title"] = title
         save_conversation(conversation)
+
+
+def _month_of(timestamp: Any) -> Optional[str]:
+    """Local "YYYY-MM" of an ISO timestamp; naive times are UTC (conversation created_at)."""
+    try:
+        moment = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone().strftime("%Y-%m")
+
+
+def usage_summary(month: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Cost of all calls in one month (local time), summed over every conversation.
+
+    A message counts in the month of its created_at; messages saved before
+    stage 4 (no created_at) use the conversation's created_at.
+
+    Args:
+        month: "YYYY-MM" (defaults to the current local month)
+
+    Returns:
+        {month, cost_usd (known costs only), calls, unknown_calls, estimated}
+    """
+    if month is None:
+        month = datetime.now().astimezone().strftime("%Y-%m")
+    ensure_data_dir()
+
+    cost = 0.0
+    calls = 0
+    unknown_calls = 0
+    estimated = False
+    with _lock:
+        for filename in os.listdir(DATA_DIR):
+            if not filename.endswith('.json') or filename.startswith('.tmp-'):
+                continue
+            try:
+                with open(os.path.join(DATA_DIR, filename), 'r') as f:
+                    conversation = json.load(f)
+            except Exception as e:
+                print(f"Warning: skipping unreadable conversation ({type(e).__name__})")
+                continue
+            for message in conversation.get("messages") or []:
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                records = message.get("usage")
+                if not isinstance(records, list):
+                    continue
+                stamp = message.get("created_at") or conversation.get("created_at")
+                if _month_of(stamp) != month:
+                    continue
+                for record in records:
+                    if not isinstance(record, dict):
+                        continue
+                    calls += 1
+                    value = record.get("cost_usd")
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        cost += value
+                    else:
+                        unknown_calls += 1
+                    if record.get("cost_source") == "estimated":
+                        estimated = True
+
+    return {
+        "month": month,
+        "cost_usd": cost,
+        "calls": calls,
+        "unknown_calls": unknown_calls,
+        "estimated": estimated,
+    }

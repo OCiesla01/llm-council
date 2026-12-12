@@ -49,7 +49,7 @@ class FakeModels:
                     results.append((f"answer {i} from {model}", None))
         return results
 
-    async def query_member(self, member, messages, timeout=None, *, stage=None, emit=None):
+    async def query_member(self, member, messages, timeout=None, *, stage=None, emit=None, on_usage=None):
         # Single calls: the chairman and the title model
         if "Generate a very short title" in messages[-1]["content"]:
             return "Test Title", None
@@ -271,7 +271,7 @@ def test_stream_persists_metadata(fake, client):
     message = saved["messages"][1]
     assert list(message) == [
         "role", "status", "error", "council", "stage1", "stage2", "stage2_skipped",
-        "stage3", "label_to_member", "aggregate_rankings",
+        "stage3", "label_to_member", "aggregate_rankings", "usage", "created_at",
     ]
     assert message["status"] == "complete" and message["error"] is None
     assert message["stage2_skipped"] is False

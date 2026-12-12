@@ -2,10 +2,13 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import Sidebar from './components/Sidebar';
 import ChatInterface from './components/ChatInterface';
 import { api } from './api';
+import TopBar from './components/TopBar';
+import { CurrencyContext } from './costs';
 import { applyEvent, newAssistantMessage } from './liveReducer';
 import './App.css';
 
 const FLUSH_FALLBACK_MS = 100;
+const CURRENCY_KEY = 'council.currency';
 
 function App() {
   const [conversations, setConversations] = useState([]);
@@ -14,6 +17,17 @@ function App() {
   // The conversation being streamed; kept apart so switching tabs never mixes events.
   const [liveConv, setLiveConv] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [currency, setCurrency] = useState(() => {
+    try {
+      return localStorage.getItem(CURRENCY_KEY) === 'PLN' ? 'PLN' : 'USD';
+    } catch {
+      return 'USD';
+    }
+  });
+  const [exchange, setExchange] = useState(null);
+  const [rateReady, setRateReady] = useState(false);
+  const [refreshingRate, setRefreshingRate] = useState(false);
+  const [summary, setSummary] = useState(null);
 
   const abortRef = useRef(null);
   const streamIdRef = useRef(null); // id of the conversation being streamed
@@ -21,6 +35,7 @@ function App() {
   const rafRef = useRef(null);
   const timerRef = useRef(null);
   const refetchTimerRef = useRef(null);
+  const currentIdRef = useRef(null);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -30,6 +45,33 @@ function App() {
       console.error('Failed to load conversations:', error);
     }
   }, []);
+
+  const loadSummary = useCallback(async () => {
+    try {
+      setSummary(await api.getUsageSummary());
+    } catch (error) {
+      console.error('Failed to load usage summary:', error);
+    }
+  }, []);
+
+  // On mount the backend fetches the current rate (POST, ~5 s NBP timeout); the input
+  // stays disabled until that settles. If it fails, fall back to the stored rate (GET).
+  useEffect(() => {
+    let stale = false;
+    api
+      .refreshExchangeRate()
+      .catch((error) => {
+        console.error('Failed to refresh exchange rate:', error);
+        return api.getExchangeRate();
+      })
+      .then((r) => !stale && setExchange(r))
+      .catch((error) => console.error('Failed to load exchange rate:', error))
+      .finally(() => !stale && setRateReady(true));
+    loadSummary();
+    return () => {
+      stale = true;
+    };
+  }, [loadSummary]);
 
   // Load conversations on mount
   useEffect(() => {
@@ -116,15 +158,53 @@ function App() {
     setCurrentConversationId(id);
   };
 
+  useEffect(() => {
+    currentIdRef.current = currentConversationId;
+  }, [currentConversationId]);
+
   const handleStop = () => {
     if (!abortRef.current) return;
+    const stoppedId = streamIdRef.current;
     abortRef.current.abort();
     flushDeltas();
     dispatchEvents([{ type: 'local_cancel' }]);
     setIsLoading(false);
     // The backend saves the partial result asynchronously; refresh the list later.
     clearTimeout(refetchTimerRef.current);
-    refetchTimerRef.current = setTimeout(loadConversations, 2000);
+    refetchTimerRef.current = setTimeout(() => {
+      loadConversations();
+      loadSummary();
+      api
+        .getConversation(stoppedId)
+        .then((conv) => {
+          // A newer stream is running: leave the live state alone.
+          if (abortRef.current || streamIdRef.current !== stoppedId) return;
+          if (conv.id !== stoppedId) return;
+          if (currentIdRef.current === stoppedId) setFetchedConversation(conv);
+          setLiveConv((prev) => (prev && prev.id === stoppedId ? null : prev));
+        })
+        .catch((error) => console.error('Failed to reload conversation:', error));
+    }, 2000);
+  };
+
+  const handleRefreshRate = async () => {
+    setRefreshingRate(true);
+    try {
+      setExchange(await api.refreshExchangeRate());
+    } catch (error) {
+      console.error('Failed to refresh exchange rate:', error);
+    } finally {
+      setRefreshingRate(false);
+    }
+  };
+
+  const handleCurrencyChange = (c) => {
+    setCurrency(c);
+    try {
+      localStorage.setItem(CURRENCY_KEY, c);
+    } catch {
+      // storage unavailable - keep in memory only
+    }
   };
 
   const patchTitle = (id, title) => {
@@ -163,12 +243,14 @@ function App() {
         return;
       }
       flushDeltas(); // keep order: pending text first
-      if (type === 'title_complete') {
-        if (event.data?.title) patchTitle(convId, event.data.title);
-        return;
+      if (type === 'title_complete' && event.data?.title) {
+        patchTitle(convId, event.data.title);
       }
-      dispatchEvents([event]);
-      if (type === 'complete') loadConversations();
+      dispatchEvents([event]); // also records usage
+      if (type === 'complete' || type === 'error') {
+        if (type === 'complete') loadConversations();
+        loadSummary();
+      }
     };
 
     let result = null;
@@ -202,6 +284,12 @@ function App() {
     }
   };
 
+  const rate = exchange?.rate ?? null;
+  const currencyValue = {
+    currency: currency === 'PLN' && rate !== null ? 'PLN' : 'USD',
+    rate,
+  };
+
   return (
     <div className="app">
       <Sidebar
@@ -210,12 +298,25 @@ function App() {
         onSelectConversation={handleSelectConversation}
         onNewConversation={handleNewConversation}
       />
-      <ChatInterface
-        conversation={displayed}
-        onSendMessage={handleSendMessage}
-        onStop={handleStop}
-        isLoading={isLoading}
-      />
+      <div className="main-column">
+        <TopBar
+          currency={currency}
+          onCurrencyChange={handleCurrencyChange}
+          exchange={exchange}
+          refreshing={refreshingRate}
+          onRefreshRate={handleRefreshRate}
+          summary={summary}
+        />
+        <CurrencyContext.Provider value={currencyValue}>
+          <ChatInterface
+            conversation={displayed}
+            onSendMessage={handleSendMessage}
+            onStop={handleStop}
+            isLoading={isLoading}
+            inputDisabled={!rateReady}
+          />
+        </CurrencyContext.Provider>
+      </div>
     </div>
   );
 }

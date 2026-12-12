@@ -59,20 +59,13 @@ def provider_for_model(model: str) -> str:
     return OPENROUTER_PREFIX_TO_PROVIDER.get(prefix, prefix)
 
 
-# Direct-mode model ids that differ from the part after "/" of the OpenRouter id.
-# The user verifies these in the direct-mode live check; they move to
-# data/models.json in stage 4.
-DIRECT_MODEL_IDS = {
-    "anthropic/claude-opus-5.5": "claude-opus-5-5",
-    "deepseek/deepseek-v4.1-flash-1017": "deepseek-flash",
-}
-
-
 def direct_model_id(openrouter_id: str) -> str:
-    """Model id for the provider's own API, derived from the OpenRouter id."""
-    if openrouter_id in DIRECT_MODEL_IDS:
-        return DIRECT_MODEL_IDS[openrouter_id]
-    return openrouter_id.split("/", 1)[-1]
+    """
+    Model id for the provider's own API: looked up in data/models.json by
+    OpenRouter id, otherwise the part after "/".
+    """
+    from .direct_models import direct_model_id as lookup
+    return lookup(openrouter_id)
 
 
 # Per-call timeout in seconds; reasoning models may get more (keys: OpenRouter ids)
@@ -169,3 +162,13 @@ TITLE_MODEL = {
 
 # Data directory for conversation storage
 DATA_DIR = "data/conversations"
+
+# Settings file (stage 4: the USD/PLN rate; stage 5 adds the rest)
+SETTINGS_PATH = "data/settings.json"
+
+# Direct-mode models (ids and prices); copied from the committed seed on startup
+MODELS_PATH = "data/models.json"
+MODELS_SEED_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models.default.json")
+
+# Cache of the public OpenRouter model catalog (prices for estimates)
+OPENROUTER_CATALOG_PATH = "data/openrouter_models.json"

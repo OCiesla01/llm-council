@@ -15,6 +15,21 @@ def _openai_compat(provider: str, api_key: str) -> OpenAICompatProvider:
     )
 
 
+def call_target(member: Dict[str, Any], key_mode: Optional[str] = None) -> Tuple[str, str]:
+    """
+    Provider that a call for this member goes to and the model id it sends.
+
+    Returns:
+        ("openrouter", OpenRouter id) in openrouter mode, otherwise
+        (member's provider, direct model id)
+    """
+    if key_mode is None:
+        key_mode = config.KEY_MODE
+    if key_mode == "openrouter":
+        return "openrouter", member["model"]
+    return member.get("provider") or "", config.direct_model_id(member["model"])
+
+
 def get_provider(
     member: Dict[str, Any],
     key_mode: Optional[str] = None,

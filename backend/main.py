@@ -7,14 +7,42 @@ from typing import List, Dict, Any
 import uuid
 import asyncio
 import copy
+from contextlib import asynccontextmanager
 
-from . import storage
+from . import config, direct_models, exchange_rate, pricing, storage
 from .config import COUNCIL_MEMBERS, CHAIRMAN
 from .providers import providers_status
 from .council import build_history
 from .run import ACTIVE_RUNS, CLOSE_TIMEOUT, CouncilRun, RunStreamResponse
 
-app = FastAPI(title="LLM Council API")
+
+async def startup_fetches():
+    """Startup work that needs the network; runs in the background."""
+    # Failure keeps the last saved rate (stale)
+    await exchange_rate.refresh_rate()
+    # Direct mode estimates costs from prices; warm the catalog cache
+    if config.KEY_MODE == "direct":
+        await pricing.ensure_catalog()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # data/models.json from the committed seed (local file, quick)
+    try:
+        await asyncio.to_thread(direct_models.ensure_models_file)
+    except Exception as e:
+        print(f"Error creating models file: {type(e).__name__}")
+    # Not awaited: startup must not wait for the network
+    task = asyncio.create_task(startup_fetches())
+    try:
+        yield
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+app = FastAPI(title="LLM Council API", lifespan=lifespan)
 
 # Enable CORS for local development
 app.add_middleware(
@@ -62,6 +90,24 @@ async def root():
 async def get_providers_status():
     """Key mode and, per provider, whether its key is set (never key values)."""
     return providers_status()
+
+
+@app.get("/api/exchange-rate")
+async def get_exchange_rate():
+    """Last known USD/PLN rate (NBP table A) with its date."""
+    return await exchange_rate.get_rate()
+
+
+@app.post("/api/exchange-rate/refresh")
+async def refresh_exchange_rate():
+    """Fetch the current rate; on failure the last saved one, stale, with an error."""
+    return await exchange_rate.refresh_rate()
+
+
+@app.get("/api/usage/summary")
+async def get_usage_summary():
+    """Cost of all calls in the current month (local time), in USD."""
+    return await asyncio.to_thread(storage.usage_summary)
 
 
 @app.get("/api/conversations", response_model=List[ConversationMetadata])

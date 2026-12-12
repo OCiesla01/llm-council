@@ -1,0 +1,61 @@
+{
+  "prices_updated": "2026-12-12",
+  "models": [
+    {
+      "provider": "openai",
+      "id": "gpt-6.2-sol",
+      "openrouter_id": "openai/gpt-6.2-sol",
+      "name": "GPT-6.2 Sol",
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 10.0
+    },
+    {
+      "provider": "anthropic",
+      "id": "claude-opus-5-5",
+      "openrouter_id": "anthropic/claude-opus-5.5",
+      "name": "Claude Opus 5.5",
+      "input_usd_per_mtok": 4.0,
+      "output_usd_per_mtok": 20.0
+    },
+    {
+      "provider": "google",
+      "id": "gemini-4-neon",
+      "openrouter_id": "google/gemini-4-neon",
+      "name": "Gemini 4 Neon",
+      "input_usd_per_mtok": 3.0,
+      "output_usd_per_mtok": 15.0
+    },
+    {
+      "provider": "xai",
+      "id": "grok-4.7",
+      "openrouter_id": "x-ai/grok-4.7",
+      "name": "Grok 4.7",
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 6.0
+    },
+    {
+      "provider": "deepseek",
+      "id": "deepseek-flash",
+      "openrouter_id": "deepseek/deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash",
+      "input_usd_per_mtok": 0.15,
+      "output_usd_per_mtok": 0.6
+    },
+    {
+      "provider": "zai",
+      "id": "glm-5.4",
+      "openrouter_id": "z-ai/glm-5.4",
+      "name": "GLM-5.4",
+      "input_usd_per_mtok": 1.4,
+      "output_usd_per_mtok": 4.4
+    },
+    {
+      "provider": "moonshot",
+      "id": "kimi-k3.1-pro",
+      "openrouter_id": "moonshotai/kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro",
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 10.0
+    }
+  ]
+}

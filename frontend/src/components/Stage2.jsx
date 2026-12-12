@@ -2,6 +2,8 @@ import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { describeEntry, resolveMember, entryStatus } from '../council';
 import StatusDot from './StatusDot';
+import CostBadge from './CostBadge';
+import { forMember, forStage } from '../costs';
 import './Stage2.css';
 
 // Replace "Response X" with the member label (bold). Needs label_to_member.
@@ -18,6 +20,7 @@ export default function Stage2({
   council,
   labelToMember,
   aggregateRankings,
+  usage,
   skipped = false,
   showTitle = true,
 }) {
@@ -50,7 +53,12 @@ export default function Stage2({
 
   return (
     <div className="stage stage2">
-      {showTitle && <h3 className="stage-title">Stage 2: Peer Rankings</h3>}
+      {showTitle && (
+        <h3 className="stage-title">
+          Stage 2: Peer Rankings
+          <CostBadge records={forStage(usage, 2)} />
+        </h3>
+      )}
 
       <h4>Raw Evaluations</h4>
       <p className="stage-description">
@@ -61,12 +69,13 @@ export default function Stage2({
       <div className="tabs">
         {items.map((item, i) => (
           <button
-            key={i}
+            key={rankings[i].member_id ?? i}
             className={`tab ${index === i ? 'active' : ''}`}
             onClick={() => setActiveTab(rankings[i].member_id ?? i)}
           >
             <StatusDot status={entryStatus(rankings[i])} />
             {item.label}
+            <CostBadge records={forMember(usage, 2, rankings[i].member_id)} />
           </button>
         ))}
       </div>

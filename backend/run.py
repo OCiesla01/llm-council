@@ -8,7 +8,8 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import anyio
 from fastapi.responses import StreamingResponse
 
-from . import council, storage
+from . import council, direct_models, pricing, storage
+from .providers import call_target
 
 # Runs that have started and not yet closed, by conversation id (strong refs,
 # so a run is never garbage collected while its tasks are alive)
@@ -18,6 +19,9 @@ CANCELLED = "Cancelled"
 
 # How long the response waits for a stopped run to save its result
 CLOSE_TIMEOUT = 10.0
+
+# How long saving the result waits for the model catalog (cost estimates)
+CATALOG_WAIT = 3.0
 
 
 class CouncilRun:
@@ -62,6 +66,7 @@ class CouncilRun:
 
         self._task: Optional[asyncio.Task] = None
         self._title_task: Optional[asyncio.Task] = None
+        self._catalog_task: Optional[asyncio.Task] = None
         self._entered = False
         self._stop_requested = False
         self._closed = asyncio.Event()
@@ -76,6 +81,8 @@ class CouncilRun:
         self.label_to_member: Dict[str, str] = {}
         self.aggregate_rankings: List[Dict[str, Any]] = []
         self.stage3: Optional[Dict[str, Any]] = None
+        self._chairman_called = False
+        self._title_usage: Optional[Dict[str, Any]] = None
         self.saved_message: Optional[Dict[str, Any]] = None
 
     # --- control ---
@@ -113,15 +120,17 @@ class CouncilRun:
         if kind in ("member_delta", "member_complete", "member_error"):
             stream = self._streams.setdefault(
                 (event["stage"], event["member_id"]),
-                {"parts": [], "done": False, "error": None},
+                {"parts": [], "done": False, "error": None, "usage": None},
             )
             if kind == "member_delta":
                 stream["parts"].append(event["text"])
             elif kind == "member_complete":
                 stream["done"] = True
+                stream["usage"] = event.get("usage")
             else:
                 stream["done"] = True
                 stream["error"] = event["message"]
+                stream["usage"] = event.get("usage")
 
     # --- task ---
 
@@ -131,6 +140,7 @@ class CouncilRun:
         try:
             if self._stop_requested:
                 raise asyncio.CancelledError()
+            self._start_catalog_prefetch()
             await self._pipeline()
             status = "complete"
         except asyncio.CancelledError:
@@ -205,6 +215,7 @@ class CouncilRun:
         self._reached_stage = 3
         emit({"type": "stage3_start"})
         if answers > 0:
+            self._chairman_called = True
             stage3 = await council.stage3_synthesize_final(
                 query, stage1, self.stage2, members, self.chairman,
                 history=self.history, emit=emit
@@ -228,10 +239,41 @@ class CouncilRun:
                 if task is not None and hasattr(task, "uncancel"):
                     task.uncancel()
 
+    def _needs_catalog(self) -> bool:
+        """
+        True if a cost may have to be estimated from the OpenRouter catalog.
+
+        OpenRouter mode: always (the catalog is the only fallback when a cost
+        is not reported; ensure_catalog does not refetch a fresh catalog).
+        Direct mode: when a member, the chairman or the title model has no
+        data/models.json price.
+        """
+        models = [*self.members, self.chairman]
+        if self.generate_title:
+            models.append(council.TITLE_MODEL)
+        for member in models:
+            provider, model = call_target(member)
+            if provider == "openrouter":
+                return True
+            if direct_models.direct_price(provider, model) is None:
+                return True
+        return False
+
+    def _start_catalog_prefetch(self):
+        """Refresh the catalog in the background while the run goes on. Never raises."""
+        try:
+            if self._needs_catalog():
+                self._catalog_task = pricing.prefetch_catalog()
+        except Exception as e:
+            print(f"Error starting catalog prefetch: {type(e).__name__}")
+
     async def _make_title(self) -> str:
-        title = await council.generate_conversation_title(self.user_query)
-        self._emit({"type": "title_complete", "data": {"title": title}})
+        title = await council.generate_conversation_title(self.user_query, on_usage=self._set_title_usage)
+        self._emit({"type": "title_complete", "data": {"title": title}, "usage": self._title_usage})
         return title
+
+    def _set_title_usage(self, record: Dict[str, Any]):
+        self._title_usage = record
 
     async def _finalize(self):
         """Stop children, save exactly once, then send the terminal event."""
@@ -254,8 +296,13 @@ class CouncilRun:
                 self.status = "error"
                 self.error = f"Internal error: {type(e).__name__}"
                 message = self._fallback_message()
+            await self._estimate_costs(message)
+            # A failing title update must never block saving the answer
             if title is not None and title != storage.DEFAULT_TITLE:
-                await asyncio.to_thread(storage.update_conversation_title, self.conversation_id, title)
+                try:
+                    await asyncio.to_thread(storage.update_conversation_title, self.conversation_id, title)
+                except Exception as e:
+                    print(f"Error saving title: {type(e).__name__}")
             await asyncio.to_thread(storage.add_assistant_message, self.conversation_id, message)
             self.saved_message = message
         except Exception as e:
@@ -264,11 +311,42 @@ class CouncilRun:
                 self.status = "error"
                 self.error = f"Internal error: {type(e).__name__}"
 
+        # The terminal event carries the saved usage (it replaces the live one)
         if self.status == "complete":
-            self._emit({"type": "complete", "status": "complete"})
+            self._emit({"type": "complete", "status": "complete", "usage": self.saved_message["usage"]})
         elif self.status == "error":
-            self._emit({"type": "error", "message": self.error or "Internal error"})
+            event = {"type": "error", "message": self.error or "Internal error"}
+            if self.saved_message is not None:
+                event["usage"] = self.saved_message.get("usage") or []
+            self._emit(event)
         # Cancelled: the client has gone (Stop) or was replaced by a newer run
+
+    async def _estimate_costs(self, message: Dict[str, Any]):
+        """
+        Price records that have tokens but no cost. Never raises.
+
+        Waits at most CATALOG_WAIT for the catalog (the fetch goes on in the
+        background); a cancelled run does not wait and is priced only from
+        what is already in memory.
+        """
+        try:
+            records = message.get("usage") or []
+            if not any(pricing.needs_estimate(r) for r in records):
+                return
+            if self.status != "cancelled":
+                task = self._catalog_task
+                if task is None:
+                    task = pricing.prefetch_catalog()
+                await pricing.wait_for_catalog(task, CATALOG_WAIT)
+            models = {member["id"]: member["model"] for member in self.members}
+            models[council.CHAIRMAN_MEMBER_ID] = self.chairman["model"]
+            models[council.TITLE_MEMBER_ID] = council.TITLE_MODEL["model"]
+            message["usage"] = [
+                pricing.reprice(r, models[r["member_id"]]) if r.get("member_id") in models else r
+                for r in records
+            ]
+        except Exception as e:
+            print(f"Error estimating costs: {type(e).__name__}")
 
     # --- partial result ---
 
@@ -294,8 +372,44 @@ class CouncilRun:
             "error": entry["error"],
         }
 
+    def _usage_records(self) -> List[Dict[str, Any]]:
+        """
+        Usage records of every call made, in stage and council order, then the title.
+
+        A call still in flight when the run stopped gets a record with unknown
+        usage; a member that failed before any call (e.g. no key) gets none.
+        """
+        records: List[Dict[str, Any]] = []
+
+        def add(stage: int, member: Dict[str, Any], member_id: str):
+            stream = self._streams.get((stage, member_id))
+            if stream is not None and stream["done"]:
+                if stream["usage"] is not None:
+                    records.append(stream["usage"])
+                return
+            record = council.unknown_usage_record({**member, "id": member_id}, stage)
+            if record is not None:
+                records.append(record)
+
+        if self._reached_stage >= 1:
+            for member in self.members:
+                add(1, member, member["id"])
+        if self.rankers is not None:
+            for member in self.rankers:
+                add(2, member, member["id"])
+        if self._chairman_called:
+            add(3, self.chairman, council.CHAIRMAN_MEMBER_ID)
+        if self._title_usage is not None:
+            records.append(self._title_usage)
+        return records
+
     def _fallback_message(self) -> Dict[str, Any]:
         """Minimal error message, saved when the partial result cannot be built."""
+        try:
+            usage = self._usage_records()
+        except Exception as e:
+            print(f"Error collecting usage: {type(e).__name__}")
+            usage = []
         return storage.build_assistant_message(
             status="error",
             error=self.error,
@@ -306,6 +420,8 @@ class CouncilRun:
             stage3={"member_id": council.CHAIRMAN_MEMBER_ID, "content": None, "error": self.error},
             label_to_member={},
             aggregate_rankings=[],
+            usage=usage,
+            created_at=storage.local_now_iso(),
         )
 
     def _build_message(self) -> Dict[str, Any]:
@@ -346,6 +462,8 @@ class CouncilRun:
             stage3=stage3,
             label_to_member=self.label_to_member if self.rankers is not None else {},
             aggregate_rankings=aggregate_rankings,
+            usage=self._usage_records(),
+            created_at=storage.local_now_iso(),
         )
 
 

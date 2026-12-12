@@ -46,6 +46,29 @@ export const api = {
     return response.json();
   },
 
+  /** Stored USD/PLN rate (NBP). */
+  async getExchangeRate() {
+    const response = await fetch(`${API_BASE}/api/exchange-rate`);
+    if (!response.ok) throw new Error('Failed to get exchange rate');
+    return response.json();
+  },
+
+  /** Fetch a fresh rate; on failure the backend returns the stored one with `error`. */
+  async refreshExchangeRate() {
+    const response = await fetch(`${API_BASE}/api/exchange-rate/refresh`, {
+      method: 'POST',
+    });
+    if (!response.ok) throw new Error('Failed to refresh exchange rate');
+    return response.json();
+  },
+
+  /** Current-month usage summary (USD). */
+  async getUsageSummary() {
+    const response = await fetch(`${API_BASE}/api/usage/summary`);
+    if (!response.ok) throw new Error('Failed to get usage summary');
+    return response.json();
+  },
+
   /**
    * Send a message and receive streaming updates.
    * @param {string} conversationId

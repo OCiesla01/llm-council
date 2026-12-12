@@ -453,3 +453,40 @@ def test_anthropic_message_stop_closes_sse_parser(monkeypatch):
     )
     assert _text(events) == "hi"
     assert closed == [True]
+
+
+# --- usage seen before an error (stage 4) ---
+
+def test_openai_usage_before_mid_stream_error_is_kept():
+    rec = Recorder(_sse(
+        {"choices": [{"delta": {"content": "partial"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 2, "cost": 0.001}},
+        {"error": {"code": 502}},
+    ))
+    events = _events(_openai(rec))
+    assert events[-2:] == [
+        Usage(7, 2, 0.001, {"prompt_tokens": 7, "completion_tokens": 2, "cost": 0.001}),
+        ProviderError("Provider error: 502"),
+    ]
+    text, usage, error = asyncio.run(collect(_openai(Recorder(rec.body)), "m", USER))
+    assert text is None and error == "Provider error: 502"
+    assert (usage.input_tokens, usage.output_tokens, usage.cost) == (7, 2, 0.001)
+
+
+def test_openai_no_usage_before_error_yields_error_only():
+    rec = Recorder(_sse({"choices": [{"delta": {"content": "x"}}]}, {"error": {"code": 500}}))
+    events = _events(_openai(rec))
+    assert not any(isinstance(e, Usage) for e in events)
+    assert events[-1] == ProviderError("Provider error: 500")
+
+
+def test_anthropic_usage_before_error_event_is_kept():
+    rec = Recorder(_anthropic_body(
+        {"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "part"}},
+        {"type": "error", "error": {"type": "overloaded_error"}},
+    ))
+    events = _events(_anthropic(rec))
+    assert events[-2:] == [
+        Usage(3, 1, None, {"input_tokens": 3, "output_tokens": 1}),
+        ProviderError("Provider error: overloaded_error"),
+    ]

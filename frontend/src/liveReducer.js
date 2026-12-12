@@ -20,7 +20,17 @@ export function newAssistantMessage() {
     stage3: null,
     label_to_member: null,
     aggregate_rankings: null,
+    usage: [],
   };
+}
+
+// Add a usage record, replacing an earlier one for the same stage + member.
+function addUsage(msg, record) {
+  if (!record) return msg;
+  const usage = (msg.usage || []).filter(
+    (r) => !(r.stage === record.stage && r.member_id === record.member_id)
+  );
+  return { ...msg, usage: [...usage, record] };
 }
 
 const waitingEntry = (memberId) => ({
@@ -103,17 +113,23 @@ export function applyEvent(conv, event) {
 
     case 'member_complete':
       return updateLast(conv, (m) =>
-        patchEntry(m, event.stage, event.member_id, (e) => ({
-          status: e.status === 'error' ? 'error' : 'done',
-        }))
+        addUsage(
+          patchEntry(m, event.stage, event.member_id, (e) => ({
+            status: e.status === 'error' ? 'error' : 'done',
+          })),
+          event.usage
+        )
       );
 
     case 'member_error':
       return updateLast(conv, (m) =>
-        patchEntry(m, event.stage, event.member_id, {
-          status: 'error',
-          error: event.message || 'Error',
-        })
+        addUsage(
+          patchEntry(m, event.stage, event.member_id, {
+            status: 'error',
+            error: event.message || 'Error',
+          }),
+          event.usage
+        )
       );
 
     case 'stage1_complete':
@@ -163,10 +179,18 @@ export function applyEvent(conv, event) {
       }));
 
     case 'title_complete':
-      return event.data?.title ? { ...conv, title: event.data.title } : conv;
+      return updateLast(
+        event.data?.title ? { ...conv, title: event.data.title } : conv,
+        (m) => addUsage(m, event.usage)
+      );
 
     case 'complete':
-      return updateLast(conv, (m) => ({ ...m, status: 'complete', phase: null }));
+      return updateLast(conv, (m) => ({
+        ...m,
+        status: 'complete',
+        phase: null,
+        usage: event.usage ?? m.usage,
+      }));
 
     case 'error':
       return updateLast(conv, (m) => ({
@@ -174,6 +198,7 @@ export function applyEvent(conv, event) {
         status: 'error',
         phase: null,
         error: event.message || 'Unknown error',
+        usage: event.usage ?? m.usage,
       }));
 
     // Local-only: the user pressed Stop.

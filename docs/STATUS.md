@@ -1,7 +1,7 @@
 # Project status
 
 ## Current stage
-Stage 4 - Costs
+Stage 5 - Council in UI
 
 ## Stages (from docs/DESIGN.pl.md, "Plan wdrożenia")
 | # | Stage | Done when | Status |
@@ -10,22 +10,20 @@ Stage 4 - Costs
 | 1 | Core cleanup: members with ids instead of model keys; save label_to_member, aggregate_rankings and council; host 127.0.0.1; remove non-streaming endpoint | The same model can sit on the council twice; aggregate ranking visible after page refresh | done |
 | 2 | Provider layer: Provider interface, OpenAICompatProvider, AnthropicProvider, registry, key_mode, /api/providers/status | The same council answers in openrouter mode and in direct mode (user checks live) | done |
 | 3 | Token streaming: providers stream; member_delta/complete/error events; incremental rendering; Stop button | All stage-1 tabs write at once; Stop saves the partial result | done |
-| 4 | Costs: usage reading, pricing.py, data/models.json, usage records, USD/PLN switch, NBP rate on start + refresh button, CostBadge, /api/usage/summary | Message total matches the provider dashboard within rounding (user checks) | todo |
+| 4 | Costs: usage reading, pricing.py, data/models.json, usage records, USD/PLN switch, NBP rate on start + refresh button, CostBadge, /api/usage/summary | Message total matches the provider dashboard within rounding (user checks) | done |
 | 5 | Council in UI: settings.json, /api/settings, /api/models, Settings modal, light/dark theme, CouncilBar, presets | Council and chairman change without touching code | todo |
 | 6 | Personas: personas in settings, system prompt in stage 1, tab labels, persona names in the chairman prompt | Two members on the same model with different personas give clearly different answers (user checks) | todo |
 
 Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 
 ## Open decisions
-- Stage 3 follow-ups (fix before or during stage 4):
-  - `run.py` `_finalize` (~L257): a failing title update would prevent saving the answer; wrap it in its own try.
+- Stage 3 follow-ups (still open):
   - Rare race on the `wait_for` timeout can store the messages in the order user1, user2, assistant1, assistant2.
-  - `Stage1.jsx` and `Stage2.jsx` tab buttons use `key={i}`; use `member_id`.
   - The input stays disabled until the title arrives (up to 30 s).
-  - The usage of cancelled calls is unknown (stage 4 must handle it).
   - Stop does not stop billing for every provider (e.g. Google, per OpenRouter docs).
   - uvicorn: Stop detection relies on ASGI spec 2.3 (Starlette 0.50); re-test Stop after any uvicorn upgrade (spec 2.4 risk).
-- Z.ai usage in streaming is unverified (`include_usage` is off for zai).
+- Z.ai usage in streaming is unverified (`include_usage` is off for zai); its cost and tokens are not confirmed.
+- `data/models.json` supports one flat price per model (no peak or long-context tiers).
 - The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
 - `npm audit` reports 18 vulnerabilities (1 critical) after npm install - fixing changes dependencies, needs user approval.
 - On Windows PowerShell use `npm.cmd` if script execution is disabled.
@@ -34,8 +32,13 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 - Google in direct mode: use Google's OpenAI-compatible endpoint via OpenAICompatProvider (user, 2026-12-11). Fall back to a separate adapter only if usage reporting or streaming turns out incomplete; ask the user first.
 - Providers deepseek, zai and moonshot added for direct mode (user).
 - `KEY_MODE` is read from `.env` until stage 5 (then `data/settings.json`).
-- Direct model ids come from `DIRECT_MODEL_IDS` in `config.py` until stage 4 (then `data/models.json`).
+- Direct model ids and prices come from `data/models.json` (git-ignored; seeded from `backend/models.default.json`, which has ids and prices).
 - Hooks run with the full path to Python 3.13 (`python` is not on PATH).
+- Minimal `data/settings.json` in stage 4: only `exchange_rate`; unknown keys are kept. Stage 5 extends it.
+- Display currency (USD/PLN) is in localStorage until stage 5 moves it to settings.
+- Missing usage is recorded as `unknown`; no cost is invented.
+- Monthly total is in the top bar until stage 5 moves it to Settings.
+- Direct prices are in `data/models.json` AND the committed seed `backend/models.default.json` (official pages 2026-12-12; DeepSeek uses the off-peak price, peak is 2x).
 
 ## Done
 - Agent setup and hooks
@@ -78,3 +81,16 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - `aclosing` for SSE parsers; adapter cancellation test with a mock transport, no network
   - 110 tests (mocks only); `npm run build` and `npm run lint` pass
   - Live check passed (user): all stage-1 tabs stream at once; Stop saves the partial result; history, collapse and status dots work
+- Stage 4: costs
+  - Usage record per call: `{member_id, stage 1|2|3|"title", provider (actually called), model, input_tokens, output_tokens, cost_usd, cost_source provider|estimated|unknown}`; the title is its own stage
+  - Saved on the assistant message (`usage`, `created_at`); terminal `complete` and `error` events carry the usage
+  - `pricing.py`: API cost, then the `data/models.json` price (direct mode), then the OpenRouter catalog cache (24 h, prefetched at run start, finalize waits max 3 s, skipped on cancel), then unknown
+  - `data/models.json` seeded from `backend/models.default.json`; `DIRECT_MODEL_IDS` removed from `config.py`
+  - Minimal `data/settings.json` (`exchange_rate`; unknown keys kept)
+  - NBP table A USD/PLN rate on startup and on refresh; last saved rate shown as stale on failure
+  - `GET /api/exchange-rate`, `POST /api/exchange-rate/refresh`, `GET /api/usage/summary`
+  - Cost badges per message and conversation (per-stage breakdown); top bar with USD/PLN switch, rate, refresh and month total
+  - Title update failure no longer blocks saving the answer; tab buttons keyed by `member_id`
+  - Test isolation (`tests/conftest.py`): temp data paths, real HTTP blocked
+  - 174 tests (mocks only); `npm run build` and `npm run lint` pass
+  - Live check passed (user): the message cost matches the OpenRouter dashboard; PLN conversion OK; exchange rate visible in the top bar

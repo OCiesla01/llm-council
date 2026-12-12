@@ -3,10 +3,15 @@
 import asyncio
 import random
 from typing import List, Dict, Any, Tuple, Optional, Callable
-from .providers import get_provider, collect, safe_error_message
+from . import pricing
+from .providers import call_target, get_provider, collect, safe_error_message
 from .config import COUNCIL_MEMBERS, CHAIRMAN, TITLE_MODEL, model_timeout
 
 CHAIRMAN_MEMBER_ID = "chairman"
+
+# member_id and stage of the title call in usage records
+TITLE_MEMBER_ID = "title"
+TITLE_STAGE = "title"
 
 # Stage 2 needs at least this many successful Stage 1 answers (spec)
 MIN_ANSWERS_FOR_REVIEW = 2
@@ -14,16 +19,20 @@ MIN_ANSWERS_FOR_REVIEW = 2
 # Receives stream events (dicts with a "type" key); must not block
 Emit = Callable[[Dict[str, Any]], None]
 
+# Receives the usage record of a call (see pricing.usage_record); must not block
+OnUsage = Callable[[Dict[str, Any]], None]
 
-def usage_to_dict(usage: Any) -> Optional[Dict[str, Any]]:
-    """Usage for events: tokens and cost only, never the raw provider object."""
-    if usage is None:
+
+def unknown_usage_record(member: Dict[str, Any], stage: Any) -> Optional[Dict[str, Any]]:
+    """Usage record with nothing known, for a call whose usage never arrived."""
+    try:
+        provider, model = call_target(member)
+        return pricing.usage_record(
+            member.get("id", CHAIRMAN_MEMBER_ID), stage, provider, model, member["model"], None
+        )
+    except Exception as e:
+        print(f"Error building usage record: {type(e).__name__}")
         return None
-    return {
-        "input_tokens": usage.input_tokens,
-        "output_tokens": usage.output_tokens,
-        "cost": usage.cost,
-    }
 
 
 async def query_member(
@@ -31,8 +40,9 @@ async def query_member(
     messages: List[Dict[str, str]],
     timeout: Optional[float] = None,
     *,
-    stage: Optional[int] = None,
-    emit: Optional[Emit] = None
+    stage: Optional[Any] = None,
+    emit: Optional[Emit] = None,
+    on_usage: Optional[OnUsage] = None
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Query one member (or the chairman / title model) through the provider registry.
@@ -42,9 +52,12 @@ async def query_member(
             council members (the chairman has none and uses "chairman")
         messages: List of message dicts with 'role' and 'content'
         timeout: Per-call timeout in seconds (defaults to the model's timeout)
-        stage: Stage number put on emitted events
+        stage: Stage put on emitted events and the usage record (1-3 or "title")
         emit: If set, receives member_delta for every text fragment and then
-            member_complete or member_error
+            member_complete or member_error, both with the usage record
+            (member_error has usage None when no call was made)
+        on_usage: If set, receives the usage record of every call made,
+            including a call cancelled half-way (usage unknown)
 
     Returns:
         Tuple of (content or None, short safe error message or None)
@@ -56,27 +69,44 @@ async def query_member(
         def on_delta(text: str) -> None:
             emit({"type": "member_delta", "stage": stage, "member_id": member_id, "text": text})
 
+    record = None
     provider, model, error = get_provider(member)
     if error is None:
         if timeout is None:
             timeout = model_timeout(member["model"])
-        # Usage goes to member_complete; usage records come in stage 4
-        content, usage, error = await collect(
-            provider, model, messages, timeout=timeout, on_delta=on_delta
-        )
+        provider_name = call_target(member)[0]
+        try:
+            content, usage, error = await collect(
+                provider, model, messages, timeout=timeout, on_delta=on_delta
+            )
+        except asyncio.CancelledError:
+            # The call was made; its usage is unknown
+            if on_usage is not None:
+                on_usage(pricing.usage_record(member_id, stage, provider_name, model, member["model"], None))
+            raise
+        # Usage seen before an error still counts
+        record = pricing.usage_record(member_id, stage, provider_name, model, member["model"], usage)
+        if on_usage is not None:
+            on_usage(record)
         if error is None:
             if emit is not None:
                 emit({
                     "type": "member_complete",
                     "stage": stage,
                     "member_id": member_id,
-                    "usage": usage_to_dict(usage),
+                    "usage": record,
                 })
             return content, None
 
     print(f"Error querying {member.get('label') or member['model']}: {error}")
     if emit is not None:
-        emit({"type": "member_error", "stage": stage, "member_id": member_id, "message": error})
+        emit({
+            "type": "member_error",
+            "stage": stage,
+            "member_id": member_id,
+            "message": error,
+            "usage": record,
+        })
     return None, error
 
 
@@ -133,6 +163,7 @@ async def query_members_parallel(
                 "stage": stage,
                 "member_id": member.get("id", CHAIRMAN_MEMBER_ID),
                 "message": error,
+                "usage": unknown_usage_record(member, stage),
             })
         results.append((None, error))
     return results
@@ -551,12 +582,13 @@ def calculate_aggregate_rankings(
     return aggregate
 
 
-async def generate_conversation_title(user_query: str) -> str:
+async def generate_conversation_title(user_query: str, on_usage: Optional[OnUsage] = None) -> str:
     """
     Generate a short title for a conversation based on the first user message.
 
     Args:
         user_query: The first user message
+        on_usage: Receives the usage record of the title call (stage "title")
 
     Returns:
         A short title (3-5 words)
@@ -571,7 +603,10 @@ Title:"""
     messages = [{"role": "user", "content": title_prompt}]
 
     # Use a fast and cheap model for title generation
-    content, _error = await query_member(TITLE_MODEL, messages, timeout=30.0)
+    title_member = {**TITLE_MODEL, "id": TITLE_MEMBER_ID}
+    content, _error = await query_member(
+        title_member, messages, timeout=30.0, stage=TITLE_STAGE, on_usage=on_usage
+    )
 
     if content is None:
         # Fallback to a generic title

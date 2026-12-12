@@ -3,7 +3,10 @@ import ReactMarkdown from 'react-markdown';
 import Stage1 from './Stage1';
 import Stage2 from './Stage2';
 import Stage3 from './Stage3';
+import CostBadge from './CostBadge';
+import MessageCost from './MessageCost';
 import { entryStatus } from '../council';
+import { forStage, conversationUsage } from '../costs';
 import './ChatInterface.css';
 
 const PHASE_TEXT = {
@@ -27,7 +30,11 @@ function EarlyStages({ msg }) {
   return (
     <>
       <div className="stages-toggle-row">
-        <span>Stage 1 / Stage 2 ({members} members)</span>
+        <span>
+          Stage 1 / Stage 2 ({members} members)
+          <CostBadge records={forStage(msg.usage, 1)} prefix="S1 " />
+          <CostBadge records={forStage(msg.usage, 2)} prefix="S2 " />
+        </span>
         <button
           type="button"
           className="stages-toggle"
@@ -39,9 +46,12 @@ function EarlyStages({ msg }) {
       </div>
       {!collapsed && (
         <>
-          {hasStage1 && <Stage1 responses={msg.stage1} council={msg.council} />}
+          {hasStage1 && (
+            <Stage1 responses={msg.stage1} council={msg.council} usage={msg.usage} />
+          )}
           {hasStage2 && (
             <Stage2
+              usage={msg.usage}
               rankings={msg.stage2}
               council={msg.council}
               labelToMember={msg.label_to_member}
@@ -60,6 +70,7 @@ export default function ChatInterface({
   onSendMessage,
   onStop,
   isLoading,
+  inputDisabled = false,
 }) {
   const [input, setInput] = useState('');
   const messagesEndRef = useRef(null);
@@ -77,7 +88,7 @@ export default function ChatInterface({
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (input.trim() && !isLoading) {
+    if (input.trim() && !isLoading && !inputDisabled) {
       onSendMessage(input);
       setInput('');
     }
@@ -90,6 +101,8 @@ export default function ChatInterface({
       handleSubmit(e);
     }
   };
+
+  const conversationRecords = conversation ? conversationUsage(conversation.messages) : null;
 
   if (!conversation) {
     return (
@@ -104,6 +117,17 @@ export default function ChatInterface({
 
   return (
     <div className="chat-interface">
+      <div className="conversation-header">
+        <span className="conversation-header-title">{conversation.title || 'New Conversation'}</span>
+        <span>
+          {conversationRecords && (
+            <>
+              Conversation total:
+              <CostBadge records={conversationRecords} />
+            </>
+          )}
+        </span>
+      </div>
       <div className="messages-container" ref={containerRef}>
         {conversation.messages.length === 0 ? (
           <div className="empty-state">
@@ -140,7 +164,11 @@ export default function ChatInterface({
                     </div>
                   )}
 
-                  {msg.stage3 && <Stage3 finalResponse={msg.stage3} council={msg.council} />}
+                  {msg.stage3 && (
+                    <Stage3 finalResponse={msg.stage3} council={msg.council} usage={msg.usage} />
+                  )}
+
+                  <MessageCost usage={msg.usage} />
 
                   {(msg.status === 'error' || msg.error) && (
                     <div className="stage-error">
@@ -163,7 +191,7 @@ export default function ChatInterface({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          disabled={isLoading}
+          disabled={isLoading || inputDisabled}
           rows={3}
         />
         {isLoading ? (
@@ -171,7 +199,7 @@ export default function ChatInterface({
             Stop
           </button>
         ) : (
-          <button type="submit" className="send-button" disabled={!input.trim()}>
+          <button type="submit" className="send-button" disabled={!input.trim() || inputDisabled}>
             Send
           </button>
         )}
