@@ -102,3 +102,11 @@ export function conversationUsage(messages) {
   }
   return any ? all : null;
 }
+
+/** "This month" text for a usage summary; null when there is no summary. */
+export function formatMonth(summary, currency = 'USD', rate = null) {
+  if (!summary) return null;
+  if (summary.calls > 0 && summary.unknown_calls === summary.calls) return '?';
+  const prefix = (summary.unknown_calls > 0 ? '≥' : '') + (summary.estimated ? '~' : '');
+  return prefix + formatAmount(summary.cost_usd, currency, rate);
+}

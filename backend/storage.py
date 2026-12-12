@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -66,8 +67,24 @@ def ensure_data_dir():
     Path(DATA_DIR).mkdir(parents=True, exist_ok=True)
 
 
+# Ids are uuids; anything else (path separators, "..") never reaches the filesystem
+_ID_PATTERN = re.compile(r'[A-Za-z0-9_-]+')
+
+
+def is_valid_id(conversation_id: Any) -> bool:
+    """True if the id is a plain file name (uuid characters only)."""
+    return isinstance(conversation_id, str) and _ID_PATTERN.fullmatch(conversation_id) is not None
+
+
 def get_conversation_path(conversation_id: str) -> str:
-    """Get the file path for a conversation."""
+    """
+    Get the file path for a conversation.
+
+    Raises:
+        ValueError: the id is not a plain file name (callers check is_valid_id first)
+    """
+    if not is_valid_id(conversation_id):
+        raise ValueError("Invalid conversation id")
     return os.path.join(DATA_DIR, f"{conversation_id}.json")
 
 
@@ -80,7 +97,12 @@ def create_conversation(conversation_id: str) -> Dict[str, Any]:
 
     Returns:
         New conversation dict
+
+    Raises:
+        ValueError: the id is not valid (ids are generated uuids)
     """
+    if not is_valid_id(conversation_id):
+        raise ValueError("Invalid conversation id")
     ensure_data_dir()
 
     conversation = {
@@ -105,8 +127,10 @@ def get_conversation(conversation_id: str) -> Optional[Dict[str, Any]]:
         conversation_id: Unique identifier for the conversation
 
     Returns:
-        Conversation dict or None if not found
+        Conversation dict or None if not found (or the id is not valid)
     """
+    if not is_valid_id(conversation_id):
+        return None
     path = get_conversation_path(conversation_id)
 
     with _lock:
@@ -117,17 +141,41 @@ def get_conversation(conversation_id: str) -> Optional[Dict[str, Any]]:
             return json.load(f)
 
 
-def save_conversation(conversation: Dict[str, Any]):
+def save_conversation(conversation: Dict[str, Any]) -> bool:
     """
     Save a conversation to storage.
 
     Args:
         conversation: Conversation dict to save
+
+    Returns:
+        False if the id is not valid (nothing is written)
     """
+    if not is_valid_id(conversation.get('id')):
+        return False
     ensure_data_dir()
 
     with _lock:
         _write_json(get_conversation_path(conversation['id']), conversation)
+    return True
+
+
+def delete_conversation(conversation_id: str) -> bool:
+    """
+    Delete a conversation file.
+
+    Returns:
+        False if it did not exist (or the id is not a plain file name)
+    """
+    if not is_valid_id(conversation_id):
+        return False
+    path = get_conversation_path(conversation_id)
+
+    with _lock:
+        if not os.path.exists(path):
+            return False
+        os.remove(path)
+        return True
 
 
 def list_conversations() -> List[Dict[str, Any]]:
@@ -161,25 +209,28 @@ def list_conversations() -> List[Dict[str, Any]]:
     return conversations
 
 
-def add_user_message(conversation_id: str, content: str):
+def add_user_message(conversation_id: str, content: str) -> bool:
     """
     Add a user message to a conversation.
 
     Args:
         conversation_id: Conversation identifier
         content: User message content
+
+    Returns:
+        False if the conversation does not exist (e.g. just deleted)
     """
     with _lock:
         conversation = get_conversation(conversation_id)
         if conversation is None:
-            raise ValueError(f"Conversation {conversation_id} not found")
+            return False
 
         conversation["messages"].append({
             "role": "user",
             "content": content
         })
 
-        save_conversation(conversation)
+        return save_conversation(conversation)
 
 
 def build_assistant_message(
@@ -228,22 +279,26 @@ def build_assistant_message(
     }
 
 
-def add_assistant_message(conversation_id: str, message: Dict[str, Any]):
+def add_assistant_message(conversation_id: str, message: Dict[str, Any]) -> bool:
     """
     Append an assistant message (see build_assistant_message) to a conversation.
 
     Args:
         conversation_id: Conversation identifier
         message: The assistant message
+
+    Returns:
+        False if the conversation does not exist (deleted while the run was
+        still saving); nothing is written
     """
     with _lock:
         conversation = get_conversation(conversation_id)
         if conversation is None:
-            raise ValueError(f"Conversation {conversation_id} not found")
+            return False
 
         conversation["messages"].append(message)
 
-        save_conversation(conversation)
+        return save_conversation(conversation)
 
 
 def crash_placeholder() -> Dict[str, Any]:
@@ -290,21 +345,24 @@ def with_missing_answers(messages: List[Dict[str, Any]], run_active: bool) -> Li
     return result
 
 
-def update_conversation_title(conversation_id: str, title: str):
+def update_conversation_title(conversation_id: str, title: str) -> bool:
     """
     Update the title of a conversation.
 
     Args:
         conversation_id: Conversation identifier
         title: New title for the conversation
+
+    Returns:
+        False if the conversation does not exist; nothing is written
     """
     with _lock:
         conversation = get_conversation(conversation_id)
         if conversation is None:
-            raise ValueError(f"Conversation {conversation_id} not found")
+            return False
 
         conversation["title"] = title
-        save_conversation(conversation)
+        return save_conversation(conversation)
 
 
 def _month_of(timestamp: Any) -> Optional[str]:

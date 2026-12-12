@@ -8,7 +8,7 @@ from datetime import datetime
 import httpx
 import pytest
 
-from backend import config, council, direct_models, pricing, run as run_module, storage
+from backend import council, direct_models, pricing, run as run_module, settings, storage
 from backend.config import build_members
 from backend.providers import Delta, ProviderError, Usage, call_target
 from backend.run import ACTIVE_RUNS, CouncilRun
@@ -634,12 +634,11 @@ def test_with_missing_answers_repairs_on_read():
 # --- HTTP: endpoint, title rule, crash repair ---
 
 @pytest.fixture
-def client(env, monkeypatch):
+def client(env, default_council):
     from fastapi.testclient import TestClient
     from backend import main
 
-    monkeypatch.setattr(main, "COUNCIL_MEMBERS", MEMBERS)
-    monkeypatch.setattr(main, "CHAIRMAN", CHAIRMAN)
+    default_council(MEMBERS, CHAIRMAN)
     return TestClient(main.app)
 
 
@@ -768,12 +767,9 @@ def _asgi_disconnect(block_send_on_delta):
 
 
 @pytest.mark.parametrize("block_send_on_delta", [False, True])
-def test_client_disconnect_cancels_and_saves_once(env, monkeypatch, block_send_on_delta):
-    from backend import main
-
+def test_client_disconnect_cancels_and_saves_once(env, default_council, block_send_on_delta):
     install, saves = env
-    monkeypatch.setattr(main, "COUNCIL_MEMBERS", MEMBERS)
-    monkeypatch.setattr(main, "CHAIRMAN", CHAIRMAN)
+    default_council(MEMBERS, CHAIRMAN)
     hang = {("answer", m["model"]) for m in MEMBERS} | {("title", council.TITLE_MODEL["model"])}
     fakes = install(hang=hang)
     storage.create_conversation("c1")
@@ -1093,7 +1089,7 @@ def _priced(model_id, price=1.0):
 
 
 def test_direct_mode_prefetches_only_without_models_json_price(env, monkeypatch):
-    monkeypatch.setattr(config, "KEY_MODE", "direct")
+    settings.update_settings({"key_mode": "direct"})
     _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair")])
     assert make_run()._needs_catalog() is False
     # The title model (not listed) needs the catalog
@@ -1101,7 +1097,7 @@ def test_direct_mode_prefetches_only_without_models_json_price(env, monkeypatch)
     _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair", None)])
     assert make_run()._needs_catalog() is True
     # OpenRouter mode: the catalog is the only fallback, always prefetched
-    monkeypatch.setattr(config, "KEY_MODE", "openrouter")
+    settings.update_settings({"key_mode": "openrouter"})
     _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair")])
     assert make_run()._needs_catalog() is True
 
@@ -1114,7 +1110,7 @@ def test_direct_mode_fully_priced_run_never_fetches_catalog(env, monkeypatch):
         council, "get_provider",
         lambda member, key_mode=None: (FakeProvider(fakes), call_target(member)[1], None),
     )
-    monkeypatch.setattr(config, "KEY_MODE", "direct")
+    settings.update_settings({"key_mode": "direct"})
     _write_direct_models([_priced("a"), _priced("b"), _priced("c"), _priced("chair")])
     calls = []
     monkeypatch.setattr(pricing, "_transport", _catalog_transport(calls))

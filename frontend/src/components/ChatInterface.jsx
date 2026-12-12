@@ -71,6 +71,9 @@ export default function ChatInterface({
   onStop,
   isLoading,
   inputDisabled = false,
+  councilBar = null,
+  blockReason = null, // why sending is blocked (council problem), or null
+  sendError = null,
 }) {
   const [input, setInput] = useState('');
   const messagesEndRef = useRef(null);
@@ -88,9 +91,13 @@ export default function ChatInterface({
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (input.trim() && !isLoading && !inputDisabled) {
-      onSendMessage(input);
+    if (input.trim() && !isLoading && !inputDisabled && !blockReason) {
+      const text = input;
       setInput('');
+      // 'rejected' = the request failed before anything streamed: give the text back.
+      Promise.resolve(onSendMessage(text)).then((r) => {
+        if (r === 'rejected') setInput((prev) => prev || text);
+      });
     }
   };
 
@@ -184,6 +191,12 @@ export default function ChatInterface({
         <div ref={messagesEndRef} />
       </div>
 
+      {councilBar}
+      {(blockReason || sendError) && (
+        <div className="send-blocked" role="alert">
+          {sendError || blockReason}
+        </div>
+      )}
       <form className="input-form" onSubmit={handleSubmit}>
         <textarea
           className="message-input"
@@ -199,7 +212,7 @@ export default function ChatInterface({
             Stop
           </button>
         ) : (
-          <button type="submit" className="send-button" disabled={!input.trim() || inputDisabled}>
+          <button type="submit" className="send-button" disabled={!input.trim() || inputDisabled || !!blockReason}>
             Send
           </button>
         )}

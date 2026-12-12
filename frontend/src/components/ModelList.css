@@ -1,0 +1,101 @@
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.model-search {
+  padding: 8px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.model-search:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.model-list-head,
+.model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 8px;
+  align-items: center;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.model-list-head {
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  font-size: 11px;
+}
+
+.model-rows {
+  list-style: none;
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.model-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-family: inherit;
+  padding: 6px 8px;
+}
+
+button.model-row {
+  cursor: pointer;
+}
+
+button.model-row:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.model-row.is-selected {
+  background: var(--bg-active);
+}
+
+.model-row.is-unavailable {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.model-name-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-price {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.no-key-tag {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--bg-chip);
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.model-list-empty {
+  padding: 8px;
+  color: var(--text-dim);
+  font-size: 12px;
+}

@@ -3,7 +3,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import config
+from backend import config, settings
 from backend.config import build_members, CHAIRMAN, PROVIDERS
 from backend.providers.anthropic import AnthropicProvider
 from backend.providers.openai_compat import OpenAICompatProvider
@@ -87,12 +87,16 @@ def test_direct_mode_unknown_provider(keys):
     assert error == "Unknown provider mistralai"
 
 
-def test_default_key_mode_comes_from_config(keys, monkeypatch):
+def test_default_key_mode_comes_from_settings(keys, monkeypatch):
     keys(OPENROUTER_API_KEY="or-fake")
+    # No settings file yet: KEY_MODE from the environment is the first-run default
     monkeypatch.setattr(config, "KEY_MODE", "direct")
     assert get_provider(_member("openai/gpt-6.2-sol"))[2] == "No API key for openai"
-    monkeypatch.setattr(config, "KEY_MODE", "openrouter")
+    # Once saved, settings.json wins
+    settings.update_settings({"key_mode": "openrouter"})
     assert get_provider(_member("openai/gpt-6.2-sol"))[2] is None
+    settings.update_settings({"key_mode": "direct"})
+    assert get_provider(_member("openai/gpt-6.2-sol"))[2] == "No API key for openai"
 
 
 def test_empty_key_counts_as_missing(keys):
@@ -109,7 +113,7 @@ def test_providers_status_endpoint_never_leaks_keys(keys, monkeypatch):
         "MOONSHOT_API_KEY": "sk-moon-supersecret-cccc",
     }
     keys(**secrets)
-    monkeypatch.setattr(config, "KEY_MODE", "direct")
+    settings.update_settings({"key_mode": "direct"})
 
     response = TestClient(main.app).get("/api/providers/status")
     assert response.status_code == 200

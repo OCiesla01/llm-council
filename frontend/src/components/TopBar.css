@@ -52,7 +52,7 @@
 
 .currency-toggle button.active {
   background: var(--accent, #4a90e2);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .rate-refresh {
@@ -91,4 +91,19 @@
 .topbar-month strong {
   color: var(--text, #333);
   font-variant-numeric: tabular-nums;
+}
+
+.topbar-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.topbar-btn:hover {
+  background: var(--bg-hover);
 }

@@ -1,17 +1,16 @@
 """FastAPI backend for LLM Council."""
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 import uuid
 import asyncio
-import copy
 from contextlib import asynccontextmanager
 
-from . import config, direct_models, exchange_rate, pricing, storage
-from .config import COUNCIL_MEMBERS, CHAIRMAN
+from . import config, direct_models, exchange_rate, model_list, pricing, settings, storage
 from .providers import providers_status
+from .providers.check import check_providers
 from .council import build_history
 from .run import ACTIVE_RUNS, CLOSE_TIMEOUT, CouncilRun, RunStreamResponse
 
@@ -21,7 +20,7 @@ async def startup_fetches():
     # Failure keeps the last saved rate (stale)
     await exchange_rate.refresh_rate()
     # Direct mode estimates costs from prices; warm the catalog cache
-    if config.KEY_MODE == "direct":
+    if await asyncio.to_thread(settings.get_key_mode) == "direct":
         await pricing.ensure_catalog()
 
 
@@ -32,6 +31,11 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(direct_models.ensure_models_file)
     except Exception as e:
         print(f"Error creating models file: {type(e).__name__}")
+    # data/settings.json: missing keys seeded (key mode from KEY_MODE on first run)
+    try:
+        await asyncio.to_thread(settings.ensure_settings)
+    except Exception as e:
+        print(f"Error seeding settings: {type(e).__name__}")
     # Not awaited: startup must not wait for the network
     task = asyncio.create_task(startup_fetches())
     try:
@@ -62,6 +66,9 @@ class CreateConversationRequest(BaseModel):
 class SendMessageRequest(BaseModel):
     """Request to send a message in a conversation."""
     content: str
+    # {"members": [{provider, model, persona_id?}], "chairman": {provider, model}};
+    # absent = the default preset. Validated by the endpoint (400, not 422).
+    council: Optional[Any] = None
 
 
 class ConversationMetadata(BaseModel):
@@ -90,6 +97,39 @@ async def root():
 async def get_providers_status():
     """Key mode and, per provider, whether its key is set (never key values)."""
     return providers_status()
+
+
+@app.post("/api/providers/check")
+async def check_providers_endpoint():
+    """Test each set key with a free request (only when the user clicks)."""
+    return await check_providers()
+
+
+@app.get("/api/settings")
+async def get_settings():
+    """Settings without secrets (exchange_rate included, read-only)."""
+    return await asyncio.to_thread(settings.get_settings)
+
+
+@app.put("/api/settings")
+async def put_settings(changes: Any = Body(...)):
+    """
+    Save a partial update of key_mode, currency, theme, presets,
+    default_preset_id and personas; returns the full settings.
+    """
+    try:
+        return await asyncio.to_thread(settings.apply_user_settings, changes)
+    except settings.SettingsError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except settings.SettingsFileError as e:
+        # The file is left as it is (fix or remove it by hand)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/models")
+async def get_models():
+    """Models available in the current key mode, with prices per million tokens."""
+    return await model_list.list_models()
 
 
 @app.get("/api/exchange-rate")
@@ -137,6 +177,53 @@ async def get_conversation(conversation_id: str):
     return conversation
 
 
+async def stop_active_run(conversation_id: str) -> bool:
+    """
+    Stop a run still going in this conversation and wait for it to save.
+
+    Returns:
+        False if the run did not close within CLOSE_TIMEOUT (it keeps saving
+        in the background); True otherwise
+    """
+    previous = ACTIVE_RUNS.get(conversation_id)
+    if previous is not None:
+        previous.stop()
+        try:
+            await asyncio.wait_for(previous.wait_closed(), CLOSE_TIMEOUT)
+        except asyncio.TimeoutError as e:
+            # The old run keeps saving in the background
+            print(f"Previous run did not close in time: {type(e).__name__}")
+            return False
+    return True
+
+
+@app.delete("/api/conversations/{conversation_id}")
+async def delete_conversation(conversation_id: str):
+    """Delete a conversation; a run still going in it is stopped first."""
+    # If the run does not close within CLOSE_TIMEOUT the conversation is still
+    # deleted: the run's late save finds no conversation and is a no-op
+    # (storage returns False, _finalize treats it as fine).
+    await stop_active_run(conversation_id)
+    deleted = await asyncio.to_thread(storage.delete_conversation, conversation_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"ok": True}
+
+
+def resolve_council(requested: Any) -> Dict[str, Any]:
+    """
+    Council snapshot for a message: the requested council or the default preset.
+
+    Raises:
+        settings.SettingsError: the requested council is invalid
+    """
+    if requested is None:
+        members, chairman = settings.default_council()
+    else:
+        members, chairman = settings.validate_council(requested)
+    return config.build_council(members, chairman)
+
+
 @app.post("/api/conversations/{conversation_id}/message/stream")
 async def send_message_stream(conversation_id: str, request: SendMessageRequest):
     """
@@ -146,17 +233,19 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
     Closing the connection (Stop) cancels the run; what arrived so far is
     saved with status "cancelled".
     """
+    # Snapshot of the council used for this message (ids m1..mN, labels);
+    # an invalid council is rejected before anything is saved or stopped
+    try:
+        council_snapshot = await asyncio.to_thread(resolve_council, request.council)
+    except settings.SettingsError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    # The whole run uses the key mode of this moment
+    key_mode = await asyncio.to_thread(settings.get_key_mode)
+
     # A newer question replaces a run still going in this conversation.
     # Accepted race: two POSTs that both arrive before the first run's start()
     # registers it in ACTIVE_RUNS both go ahead (single-user app, one UI).
-    previous = ACTIVE_RUNS.get(conversation_id)
-    if previous is not None:
-        previous.stop()
-        try:
-            await asyncio.wait_for(previous.wait_closed(), CLOSE_TIMEOUT)
-        except asyncio.TimeoutError as e:
-            # The old run keeps saving in the background; go on with the new one
-            print(f"Previous run did not close in time: {type(e).__name__}")
+    await stop_active_run(conversation_id)
 
     # Check if conversation exists
     conversation = await asyncio.to_thread(storage.get_conversation, conversation_id)
@@ -167,20 +256,19 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
     history = build_history(conversation["messages"])
     generate_title = conversation.get("title", storage.DEFAULT_TITLE) == storage.DEFAULT_TITLE
 
-    # Snapshot of the council used for this message
-    members = copy.deepcopy(COUNCIL_MEMBERS)
-    chairman = copy.deepcopy(CHAIRMAN)
-
-    # The question is saved right away; the run saves the answer when it ends
-    await asyncio.to_thread(storage.add_user_message, conversation_id, request.content)
+    # The question is saved right away; the run saves the answer when it ends.
+    # False: the conversation was deleted after the check above
+    if not await asyncio.to_thread(storage.add_user_message, conversation_id, request.content):
+        raise HTTPException(status_code=404, detail="Conversation not found")
 
     run = CouncilRun(
         conversation_id,
         request.content,
-        members,
-        chairman,
+        council_snapshot["members"],
+        council_snapshot["chairman"],
         history=history,
         generate_title=generate_title,
+        key_mode=key_mode,
     )
     return RunStreamResponse(run)
 

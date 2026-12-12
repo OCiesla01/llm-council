@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import anyio
 from fastapi.responses import StreamingResponse
 
-from . import council, direct_models, pricing, storage
+from . import council, direct_models, pricing, settings, storage
 from .providers import call_target
 
 # Runs that have started and not yet closed, by conversation id (strong refs,
@@ -36,6 +36,8 @@ class CouncilRun:
     Events go to `events` (unbounded queue, None = end of stream) and are
     folded into the partial state, so a cancelled run can save the text
     that already arrived.
+
+    The key mode is read once at creation; every call in the run uses it.
     """
 
     def __init__(
@@ -47,7 +49,8 @@ class CouncilRun:
         *,
         history: Optional[List[Dict[str, str]]] = None,
         generate_title: bool = False,
-        rng: Optional[random.Random] = None
+        rng: Optional[random.Random] = None,
+        key_mode: Optional[str] = None
     ):
         self.conversation_id = conversation_id
         self.user_query = user_query
@@ -57,6 +60,8 @@ class CouncilRun:
         self.history = list(history or [])
         self.generate_title = generate_title
         self.rng = rng if rng is not None else random.Random()
+        # Snapshot: switching the key mode mid-run never mixes modes in one run
+        self.key_mode = key_mode if key_mode is not None else settings.get_key_mode()
 
         self.events: asyncio.Queue = asyncio.Queue()
         # new -> running -> finalizing -> closed
@@ -180,7 +185,7 @@ class CouncilRun:
         # Stage 1: every member answers (with the conversation history)
         self._reached_stage = 1
         stage1 = await council.stage1_collect_responses(
-            query, members, history=self.history, emit=emit
+            query, members, history=self.history, emit=emit, key_mode=self.key_mode
         )
         self.stage1 = stage1
         emit({"type": "stage1_complete", "data": stage1, "metadata": {"council": self.council}})
@@ -198,7 +203,9 @@ class CouncilRun:
             self.label_to_member = label_to_member
             self._reached_stage = 2
             emit({"type": "stage2_start", "metadata": {"label_to_member": label_to_member}})
-            stage2 = await council.stage2_run_rankings(rankers, messages, emit=emit)
+            stage2 = await council.stage2_run_rankings(
+                rankers, messages, emit=emit, key_mode=self.key_mode
+            )
             self.stage2 = stage2
             self.aggregate_rankings = council.calculate_aggregate_rankings(stage2, label_to_member)
         emit({
@@ -218,7 +225,7 @@ class CouncilRun:
             self._chairman_called = True
             stage3 = await council.stage3_synthesize_final(
                 query, stage1, self.stage2, members, self.chairman,
-                history=self.history, emit=emit
+                history=self.history, emit=emit, key_mode=self.key_mode
             )
         else:
             stage3 = {
@@ -252,7 +259,7 @@ class CouncilRun:
         if self.generate_title:
             models.append(council.TITLE_MODEL)
         for member in models:
-            provider, model = call_target(member)
+            provider, model = call_target(member, self.key_mode)
             if provider == "openrouter":
                 return True
             if direct_models.direct_price(provider, model) is None:
@@ -268,7 +275,9 @@ class CouncilRun:
             print(f"Error starting catalog prefetch: {type(e).__name__}")
 
     async def _make_title(self) -> str:
-        title = await council.generate_conversation_title(self.user_query, on_usage=self._set_title_usage)
+        title = await council.generate_conversation_title(
+            self.user_query, on_usage=self._set_title_usage, key_mode=self.key_mode
+        )
         self._emit({"type": "title_complete", "data": {"title": title}, "usage": self._title_usage})
         return title
 
@@ -303,6 +312,8 @@ class CouncilRun:
                     await asyncio.to_thread(storage.update_conversation_title, self.conversation_id, title)
                 except Exception as e:
                     print(f"Error saving title: {type(e).__name__}")
+            # False: the conversation was deleted (DELETE did not wait for this
+            # run to close); nothing to save into, which is not an error
             await asyncio.to_thread(storage.add_assistant_message, self.conversation_id, message)
             self.saved_message = message
         except Exception as e:
@@ -387,7 +398,7 @@ class CouncilRun:
                 if stream["usage"] is not None:
                     records.append(stream["usage"])
                 return
-            record = council.unknown_usage_record({**member, "id": member_id}, stage)
+            record = council.unknown_usage_record({**member, "id": member_id}, stage, self.key_mode)
             if record is not None:
                 records.append(record)
 

@@ -1,3 +1,79 @@
+/* Theme variables. Light is the default; dark applies via [data-theme="dark"],
+   which App sets on <html> (explicit choice, or the system preference). */
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --bg-subtle: #fafafa;
+  --bg-sidebar: #f8f8f8;
+  --bg-page: #f5f5f5;
+  --bg-hover: #f0f0f0;
+  --bg-active: #e8f0fe;
+  --bg-info: #f0f7ff;
+  --bg-loading: #f9fafb;
+  --bg-chip: #eeeeee;
+  --badge-bg: #eef1f5;
+  --code-bg: #f5f5f5;
+  --border: #e0e0e0;
+  --border-strong: #d0d0d0;
+  --border-info: #d0e7ff;
+  --text: #333333;
+  --text-muted: #666666;
+  --text-dim: #888888;
+  --text-faint: #999999;
+  --accent: #4a90e2;
+  --accent-hover: #357abd;
+  --accent-strong: #2a7ae2;
+  --on-accent: #ffffff;
+  --focus-ring: rgba(74, 144, 226, 0.1);
+  --success-bg: #f0fff0;
+  --success-border: #c8e6c8;
+  --success: #2d8a2d;
+  --danger: #c0392b;
+  --warn: #a15c00;
+  --writing: #f5a623;
+  --disabled: #cccccc;
+  --dot-idle: #aaaaaa;
+  --overlay: rgba(0, 0, 0, 0.4);
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #1c1e22;
+  --bg-subtle: #23262b;
+  --bg-sidebar: #181a1d;
+  --bg-page: #141518;
+  --bg-hover: #2d3138;
+  --bg-active: #223349;
+  --bg-info: #1f2b3a;
+  --bg-loading: #23262b;
+  --bg-chip: #33373e;
+  --badge-bg: #2c3037;
+  --code-bg: #101114;
+  --border: #33373e;
+  --border-strong: #454a53;
+  --border-info: #2f4560;
+  --text: #e3e5e8;
+  --text-muted: #aab0b8;
+  --text-dim: #8c929b;
+  --text-faint: #767c85;
+  --accent: #5a9fee;
+  --accent-hover: #7ab3f2;
+  --accent-strong: #7ab3f2;
+  --on-accent: #0f1620;
+  --focus-ring: rgba(90, 159, 238, 0.25);
+  --success-bg: #17261a;
+  --success-border: #2e5133;
+  --success: #62c26c;
+  --danger: #ef6a5b;
+  --warn: #e0a040;
+  --writing: #f5a623;
+  --disabled: #3d4148;
+  --dot-idle: #6b7079;
+  --overlay: rgba(0, 0, 0, 0.6);
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.6);
+}
+
 :root {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', sans-serif;
   line-height: 1.5;
@@ -19,7 +95,8 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  background: #f5f5f5;
+  background: var(--bg-page);
+  color: var(--text);
 }
 
 #root {
@@ -70,7 +147,7 @@ body {
 }
 
 .markdown-content pre {
-  background: #f5f5f5;
+  background: var(--code-bg);
   padding: 12px;
   border-radius: 4px;
   overflow-x: auto;
@@ -78,7 +155,7 @@ body {
 }
 
 .markdown-content code {
-  background: #f5f5f5;
+  background: var(--code-bg);
   padding: 2px 6px;
   border-radius: 3px;
   font-family: monospace;
@@ -93,6 +170,6 @@ body {
 .markdown-content blockquote {
   margin: 0 0 12px 0;
   padding-left: 16px;
-  border-left: 4px solid #ddd;
-  color: #666;
+  border-left: 4px solid var(--border-strong);
+  color: var(--text-muted);
 }

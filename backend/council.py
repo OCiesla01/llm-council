@@ -23,10 +23,12 @@ Emit = Callable[[Dict[str, Any]], None]
 OnUsage = Callable[[Dict[str, Any]], None]
 
 
-def unknown_usage_record(member: Dict[str, Any], stage: Any) -> Optional[Dict[str, Any]]:
+def unknown_usage_record(
+    member: Dict[str, Any], stage: Any, key_mode: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     """Usage record with nothing known, for a call whose usage never arrived."""
     try:
-        provider, model = call_target(member)
+        provider, model = call_target(member, key_mode)
         return pricing.usage_record(
             member.get("id", CHAIRMAN_MEMBER_ID), stage, provider, model, member["model"], None
         )
@@ -42,7 +44,8 @@ async def query_member(
     *,
     stage: Optional[Any] = None,
     emit: Optional[Emit] = None,
-    on_usage: Optional[OnUsage] = None
+    on_usage: Optional[OnUsage] = None,
+    key_mode: Optional[str] = None
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Query one member (or the chairman / title model) through the provider registry.
@@ -58,6 +61,7 @@ async def query_member(
             (member_error has usage None when no call was made)
         on_usage: If set, receives the usage record of every call made,
             including a call cancelled half-way (usage unknown)
+        key_mode: Key mode of the run (None = current setting)
 
     Returns:
         Tuple of (content or None, short safe error message or None)
@@ -70,11 +74,11 @@ async def query_member(
             emit({"type": "member_delta", "stage": stage, "member_id": member_id, "text": text})
 
     record = None
-    provider, model, error = get_provider(member)
+    provider, model, error = get_provider(member, key_mode)
     if error is None:
         if timeout is None:
             timeout = model_timeout(member["model"])
-        provider_name = call_target(member)[0]
+        provider_name = call_target(member, key_mode)[0]
         try:
             content, usage, error = await collect(
                 provider, model, messages, timeout=timeout, on_delta=on_delta
@@ -115,7 +119,8 @@ async def query_members_parallel(
     messages: List[Dict[str, str]],
     *,
     stage: Optional[int] = None,
-    emit: Optional[Emit] = None
+    emit: Optional[Emit] = None,
+    key_mode: Optional[str] = None
 ) -> List[Tuple[Optional[str], Optional[str]]]:
     """
     Query multiple members in parallel.
@@ -129,7 +134,7 @@ async def query_members_parallel(
         List aligned with `members` of (content or None, error or None)
     """
     tasks = [
-        asyncio.create_task(query_member(member, messages, stage=stage, emit=emit))
+        asyncio.create_task(query_member(member, messages, stage=stage, emit=emit, key_mode=key_mode))
         for member in members
     ]
     if not tasks:
@@ -163,7 +168,7 @@ async def query_members_parallel(
                 "stage": stage,
                 "member_id": member.get("id", CHAIRMAN_MEMBER_ID),
                 "message": error,
-                "usage": unknown_usage_record(member, stage),
+                "usage": unknown_usage_record(member, stage, key_mode),
             })
         results.append((None, error))
     return results
@@ -219,7 +224,8 @@ async def stage1_collect_responses(
     members: Optional[List[Dict[str, Any]]] = None,
     *,
     history: Optional[List[Dict[str, str]]] = None,
-    emit: Optional[Emit] = None
+    emit: Optional[Emit] = None,
+    key_mode: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
     Stage 1: Collect individual responses from all council members.
@@ -229,6 +235,7 @@ async def stage1_collect_responses(
         members: Council members (defaults to COUNCIL_MEMBERS)
         history: Earlier exchanges of the conversation (see build_history)
         emit: Receives member_* events with stage 1
+        key_mode: Key mode of the run (None = current setting)
 
     Returns:
         List aligned with `members` of dicts with 'member_id', 'content'
@@ -240,7 +247,7 @@ async def stage1_collect_responses(
     messages = list(history or []) + [{"role": "user", "content": user_query}]
 
     # Query all members in parallel (one independent call per member)
-    responses = await query_members_parallel(members, messages, stage=1, emit=emit)
+    responses = await query_members_parallel(members, messages, stage=1, emit=emit, key_mode=key_mode)
 
     # Format results
     stage1_results = []
@@ -353,7 +360,8 @@ async def stage2_run_rankings(
     rankers: List[Dict[str, Any]],
     messages: List[Dict[str, str]],
     *,
-    emit: Optional[Emit] = None
+    emit: Optional[Emit] = None,
+    key_mode: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
     Stage 2 calls: every ranker evaluates the anonymized answers (no history).
@@ -362,7 +370,7 @@ async def stage2_run_rankings(
         List aligned with `rankers` of dicts with 'member_id', 'content',
         'parsed_ranking' and 'error'
     """
-    responses = await query_members_parallel(rankers, messages, stage=2, emit=emit)
+    responses = await query_members_parallel(rankers, messages, stage=2, emit=emit, key_mode=key_mode)
 
     # Format results
     stage2_results = []
@@ -392,7 +400,8 @@ async def stage2_collect_rankings(
     members: Optional[List[Dict[str, Any]]] = None,
     *,
     rng: Optional[random.Random] = None,
-    emit: Optional[Emit] = None
+    emit: Optional[Emit] = None,
+    key_mode: Optional[str] = None
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """
     Stage 2: Each member that answered in Stage 1 ranks the anonymized responses.
@@ -405,7 +414,7 @@ async def stage2_collect_rankings(
     if count_successful(stage1_results) < MIN_ANSWERS_FOR_REVIEW:
         return [], {}
     rankers, label_to_member, messages = build_stage2_plan(user_query, stage1_results, members, rng)
-    stage2_results = await stage2_run_rankings(rankers, messages, emit=emit)
+    stage2_results = await stage2_run_rankings(rankers, messages, emit=emit, key_mode=key_mode)
     return stage2_results, label_to_member
 
 
@@ -417,7 +426,8 @@ async def stage3_synthesize_final(
     chairman: Optional[Dict[str, Any]] = None,
     *,
     history: Optional[List[Dict[str, str]]] = None,
-    emit: Optional[Emit] = None
+    emit: Optional[Emit] = None,
+    key_mode: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Stage 3: Chairman synthesizes final response.
@@ -430,6 +440,7 @@ async def stage3_synthesize_final(
         chairman: Chairman config (defaults to CHAIRMAN)
         history: Earlier exchanges, sent before the chairman prompt
         emit: Receives member_* events with stage 3 and member_id "chairman"
+        key_mode: Key mode of the run (None = current setting)
 
     Returns:
         Dict with 'member_id' ("chairman"), 'content' and 'error' keys
@@ -476,7 +487,7 @@ Provide a clear, well-reasoned final answer that represents the council's collec
 
     # Query the chairman model (its id in results and events is "chairman")
     chairman_member = {**chairman, "id": CHAIRMAN_MEMBER_ID}
-    content, error = await query_member(chairman_member, messages, stage=3, emit=emit)
+    content, error = await query_member(chairman_member, messages, stage=3, emit=emit, key_mode=key_mode)
 
     if content is None:
         # Chairman failure goes into the error field, not the content
@@ -582,13 +593,18 @@ def calculate_aggregate_rankings(
     return aggregate
 
 
-async def generate_conversation_title(user_query: str, on_usage: Optional[OnUsage] = None) -> str:
+async def generate_conversation_title(
+    user_query: str,
+    on_usage: Optional[OnUsage] = None,
+    key_mode: Optional[str] = None
+) -> str:
     """
     Generate a short title for a conversation based on the first user message.
 
     Args:
         user_query: The first user message
         on_usage: Receives the usage record of the title call (stage "title")
+        key_mode: Key mode of the run (None = current setting)
 
     Returns:
         A short title (3-5 words)
@@ -605,7 +621,8 @@ Title:"""
     # Use a fast and cheap model for title generation
     title_member = {**TITLE_MODEL, "id": TITLE_MEMBER_ID}
     content, _error = await query_member(
-        title_member, messages, timeout=30.0, stage=TITLE_STAGE, on_usage=on_usage
+        title_member, messages, timeout=30.0, stage=TITLE_STAGE, on_usage=on_usage,
+        key_mode=key_mode
     )
 
     if content is None:

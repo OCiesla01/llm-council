@@ -5,30 +5,30 @@
   margin-right: 6px;
   border-radius: 50%;
   vertical-align: middle;
-  background: #bbb;
+  background: var(--dot-idle);
 }
 
 .status-waiting {
   background: transparent;
-  border: 1px solid #aaa;
+  border: 1px solid var(--dot-idle);
   box-sizing: border-box;
 }
 
 .status-writing {
-  background: #f5a623;
+  background: var(--writing);
   animation: status-pulse 1s ease-in-out infinite;
 }
 
 .status-done {
-  background: #2d8a2d;
+  background: var(--success);
 }
 
 .status-error {
-  background: #c0392b;
+  background: var(--danger);
 }
 
 .status-cancelled {
-  background: #888;
+  background: var(--text-dim);
 }
 
 @keyframes status-pulse {
@@ -40,9 +40,9 @@
 .entry-note {
   margin-top: 8px;
   font-size: 13px;
-  color: #888;
+  color: var(--text-dim);
 }
 
 .entry-note.is-error {
-  color: #c0392b;
+  color: var(--danger);
 }

@@ -26,7 +26,7 @@ CATALOG_RETRY_AFTER = 300.0
 # Tests set a mock transport here; None = real network
 _transport: Optional[httpx.AsyncBaseTransport] = None
 
-# In-memory catalog {"fetched_at": ISO, "models": {id: {"prompt", "completion"}}}
+# In-memory catalog {"fetched_at": ISO, "models": {id: {"prompt", "completion", "name"?}}}
 _catalog: Optional[Dict[str, Any]] = None
 _last_failure: Optional[float] = None
 # In-flight background ensure_catalog() (see prefetch_catalog)
@@ -66,9 +66,12 @@ def _to_price(value: Any) -> Optional[float]:
     return price
 
 
-def parse_catalog(payload: Any) -> Dict[str, Dict[str, float]]:
-    """Prices per model id from the /models response; models without prices are left out."""
-    models: Dict[str, Dict[str, float]] = {}
+def parse_catalog(payload: Any) -> Dict[str, Dict[str, Any]]:
+    """
+    Prices (and the display name, when given) per model id from the /models
+    response; models without prices are left out.
+    """
+    models: Dict[str, Dict[str, Any]] = {}
     items = payload.get("data") if isinstance(payload, dict) else None
     for item in items or []:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
@@ -80,7 +83,10 @@ def parse_catalog(payload: Any) -> Dict[str, Dict[str, float]]:
         completion = _to_price(pricing.get("completion"))
         if prompt is None or completion is None:
             continue
-        models[item["id"]] = {"prompt": prompt, "completion": completion}
+        entry: Dict[str, Any] = {"prompt": prompt, "completion": completion}
+        if isinstance(item.get("name"), str) and item["name"].strip():
+            entry["name"] = item["name"].strip()
+        models[item["id"]] = entry
     return models
 
 
@@ -192,6 +198,14 @@ async def wait_for_catalog(task: asyncio.Task, timeout: float) -> bool:
     except Exception as e:
         print(f"Model catalog prefetch failed: {type(e).__name__}")
         return False
+
+
+def catalog_models() -> Optional[Dict[str, Dict[str, Any]]]:
+    """Models of the catalog in memory (no I/O), or None if not loaded."""
+    if _catalog is None:
+        return None
+    models = _catalog.get("models")
+    return models if isinstance(models, dict) else None
 
 
 def catalog_price(openrouter_id: str) -> Optional[Tuple[float, float]]:

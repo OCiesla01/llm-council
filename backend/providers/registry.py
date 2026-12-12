@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from .. import config
+from .. import config, settings
 from .anthropic import AnthropicProvider
 from .base import Provider
 from .openai_compat import OpenAICompatProvider
@@ -24,7 +24,7 @@ def call_target(member: Dict[str, Any], key_mode: Optional[str] = None) -> Tuple
         (member's provider, direct model id)
     """
     if key_mode is None:
-        key_mode = config.KEY_MODE
+        key_mode = settings.get_key_mode()
     if key_mode == "openrouter":
         return "openrouter", member["model"]
     return member.get("provider") or "", config.direct_model_id(member["model"])
@@ -44,14 +44,15 @@ def get_provider(
 
     Args:
         member: Dict with "provider" (vendor) and "model" (OpenRouter id)
-        key_mode: "openrouter" or "direct" (defaults to config.KEY_MODE)
+        key_mode: "openrouter" or "direct" (defaults to the settings key mode;
+            a run passes its own snapshot)
 
     Returns:
         Tuple of (provider or None, model id, short error or None).
         When the error is set no call must be made.
     """
     if key_mode is None:
-        key_mode = config.KEY_MODE
+        key_mode = settings.get_key_mode()
     model = member["model"]
 
     if key_mode == "openrouter":
@@ -83,4 +84,4 @@ def providers_status() -> Dict[str, Any]:
         {"provider": name, "key_set": config.get_api_key(name) is not None}
         for name in config.PROVIDERS
     ]
-    return {"key_mode": config.KEY_MODE, "providers": providers}
+    return {"key_mode": settings.get_key_mode(), "providers": providers}

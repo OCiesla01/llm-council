@@ -7,7 +7,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # Key mode: "openrouter" (one key for every model) or "direct" (one key per
-# provider, no mixing). Moves to data/settings.json in stage 5.
+# provider, no mixing). KEY_MODE from the environment is only the first-run
+# default; data/settings.json is the source of truth (settings.get_key_mode).
 KEY_MODES = ("openrouter", "direct")
 KEY_MODE = os.getenv("KEY_MODE", "openrouter").strip().lower()
 if KEY_MODE not in KEY_MODES:
@@ -135,7 +136,48 @@ def build_members(models: List[str]) -> List[Dict[str, Any]]:
     ]
 
 
-# Council members - each has its own id, so the same model may appear twice
+# A council needs at least this many members (spec); the UI warns above 6
+MIN_MEMBERS = 2
+
+
+def build_council(
+    members: List[Dict[str, Any]],
+    chairman: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Council snapshot for one message from member and chairman specs.
+
+    Args:
+        members: Validated specs {provider, model, persona_id} in council order
+            (duplicates allowed)
+        chairman: Validated spec {provider, model}
+
+    Returns:
+        {"members": [{id, provider, model, label, persona_id}],
+         "chairman": {provider, model, label}}; ids are m1..mN
+    """
+    labels = make_member_labels([m["model"] for m in members])
+    return {
+        "members": [
+            {
+                "id": f"m{i}",
+                "provider": m["provider"],
+                "model": m["model"],
+                "label": label,
+                "persona_id": m.get("persona_id"),
+            }
+            for i, (m, label) in enumerate(zip(members, labels), start=1)
+        ],
+        "chairman": {
+            "provider": chairman["provider"],
+            "model": chairman["model"],
+            "label": default_label(chairman["model"]),
+        },
+    }
+
+
+# Default council (first-run preset in data/settings.json) - each has its own
+# id, so the same model may appear twice
 COUNCIL_MEMBERS = build_members([
     "openai/gpt-6.2-sol",
     "anthropic/claude-opus-5.5",
@@ -163,7 +205,7 @@ TITLE_MODEL = {
 # Data directory for conversation storage
 DATA_DIR = "data/conversations"
 
-# Settings file (stage 4: the USD/PLN rate; stage 5 adds the rest)
+# Settings file: key mode, currency, theme, presets, personas, USD/PLN rate
 SETTINGS_PATH = "data/settings.json"
 
 # Direct-mode models (ids and prices); copied from the committed seed on startup

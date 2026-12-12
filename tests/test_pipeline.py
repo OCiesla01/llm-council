@@ -30,7 +30,7 @@ class FakeModels:
         self.chairman_error = chairman_error
         self.parallel_calls = []
 
-    async def query_members_parallel(self, members, messages, *, stage=None, emit=None):
+    async def query_members_parallel(self, members, messages, *, stage=None, emit=None, key_mode=None):
         prompt = messages[-1]["content"]
         is_ranking = "FINAL RANKING:" in prompt
         models = [m["model"] for m in members]
@@ -49,7 +49,8 @@ class FakeModels:
                     results.append((f"answer {i} from {model}", None))
         return results
 
-    async def query_member(self, member, messages, timeout=None, *, stage=None, emit=None, on_usage=None):
+    async def query_member(self, member, messages, timeout=None, *, stage=None, emit=None, on_usage=None,
+                           key_mode=None):
         # Single calls: the chairman and the title model
         if "Generate a very short title" in messages[-1]["content"]:
             return "Test Title", None
@@ -143,7 +144,7 @@ def test_chairman_prompt_uses_member_labels(fake, monkeypatch):
     fake()
     seen = {}
 
-    async def chairman_call(member, messages, timeout=None, *, stage=None, emit=None):
+    async def chairman_call(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None):
         seen["prompt"] = messages[-1]["content"]
         return "ok", None
 
@@ -171,7 +172,7 @@ def test_all_stage1_fail_gives_empty_stage2(fake):
 def test_parallel_results_by_position_with_duplicates(monkeypatch):
     calls = []
 
-    async def fake_query(member, messages, timeout=None, *, stage=None, emit=None):
+    async def fake_query(member, messages, timeout=None, *, stage=None, emit=None, key_mode=None):
         calls.append(member["model"])
         if len(calls) == 2:
             raise RuntimeError("boom")
@@ -240,13 +241,12 @@ def _read_events(response):
 
 
 @pytest.fixture
-def client(monkeypatch, tmp_path):
+def client(monkeypatch, tmp_path, default_council):
     from fastapi.testclient import TestClient
     from backend import main
 
     monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(main, "COUNCIL_MEMBERS", MEMBERS)
-    monkeypatch.setattr(main, "CHAIRMAN", CHAIRMAN)
+    default_council(MEMBERS, CHAIRMAN)
     return TestClient(main.app)
 
 
@@ -263,7 +263,10 @@ def test_stream_persists_metadata(fake, client):
     ]
     assert [e["type"] for e in events].count("title_complete") == 1
     by_type = {e["type"]: e for e in events}
-    assert by_type["stage1_complete"]["metadata"]["council"] == {"members": MEMBERS, "chairman": CHAIRMAN}
+    # The snapshot adds persona_id (stage 6) to every member
+    assert by_type["stage1_complete"]["metadata"]["council"] == {
+        "members": [{**m, "persona_id": None} for m in MEMBERS], "chairman": CHAIRMAN,
+    }
     label_to_member = by_type["stage2_complete"]["metadata"]["label_to_member"]
     assert sorted(label_to_member.values()) == ["m1", "m3"]
 

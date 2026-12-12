@@ -5,7 +5,17 @@ export default function Sidebar({
   currentConversationId,
   onSelectConversation,
   onNewConversation,
+  onDeleteConversation,
+  busyConversationId,
 }) {
+  const handleDelete = (e, conv) => {
+    e.stopPropagation();
+    const name = conv.title || 'New Conversation';
+    if (window.confirm(`Delete conversation "${name}"? This cannot be undone.`)) {
+      onDeleteConversation(conv.id);
+    }
+  };
+
   return (
     <div className="sidebar">
       <div className="sidebar-header">
@@ -27,12 +37,28 @@ export default function Sidebar({
               }`}
               onClick={() => onSelectConversation(conv.id)}
             >
-              <div className="conversation-title">
-                {conv.title || 'New Conversation'}
+              <div className="conversation-text">
+                <div className="conversation-title">
+                  {conv.title || 'New Conversation'}
+                </div>
+                <div className="conversation-meta">
+                  {conv.message_count} messages
+                </div>
               </div>
-              <div className="conversation-meta">
-                {conv.message_count} messages
-              </div>
+              <button
+                type="button"
+                className="conversation-delete"
+                aria-label="Delete conversation"
+                title={
+                  conv.id === busyConversationId
+                    ? 'Stop generation before deleting'
+                    : 'Delete conversation'
+                }
+                disabled={conv.id === busyConversationId}
+                onClick={(e) => handleDelete(e, conv)}
+              >
+                ×
+              </button>
             </div>
           ))
         )}

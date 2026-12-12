@@ -1,4 +1,4 @@
-import { formatAmount } from '../costs';
+import { formatMonth } from '../costs';
 import './TopBar.css';
 
 export default function TopBar({
@@ -8,6 +8,9 @@ export default function TopBar({
   refreshing,
   onRefreshRate,
   summary, // {month, cost_usd, calls, unknown_calls, estimated} | null
+  theme, // effective: 'light' | 'dark'
+  onToggleTheme,
+  onOpenSettings,
 }) {
   const rate = exchange?.rate ?? null;
   const fallback = currency === 'PLN' && rate === null;
@@ -19,15 +22,7 @@ export default function TopBar({
       ? `1 USD = ${rate.toFixed(4)} PLN (NBP, ${exchange.effective_date ?? 'unknown date'})${errorNote}. Click to refresh.`
       : `No exchange rate available${errorNote}. Click to retry.`;
 
-  let monthText = null;
-  if (summary) {
-    if (summary.calls > 0 && summary.unknown_calls === summary.calls) {
-      monthText = '?';
-    } else {
-      const prefix = (summary.unknown_calls > 0 ? '≥' : '') + (summary.estimated ? '~' : '');
-      monthText = prefix + formatAmount(summary.cost_usd, shown, rate);
-    }
-  }
+  const monthText = formatMonth(summary, shown, rate);
 
   return (
     <header className="topbar">
@@ -69,6 +64,19 @@ export default function TopBar({
         {fallback && <span className="topbar-note is-warn">no PLN rate - showing USD</span>}
       </div>
 
+      <div className="topbar-group">
+        <button
+          type="button"
+          className="topbar-btn"
+          onClick={onToggleTheme}
+          aria-label="Toggle light/dark theme"
+          title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+        >
+          {theme === 'dark' ? '☀' : '☾'}
+        </button>
+        <button type="button" className="topbar-btn" onClick={onOpenSettings}>
+          Settings
+        </button>
       {monthText && (
         <div
           className="topbar-month"
@@ -79,6 +87,7 @@ export default function TopBar({
           This month: <strong>{monthText}</strong>
         </div>
       )}
+      </div>
     </header>
   );
 }

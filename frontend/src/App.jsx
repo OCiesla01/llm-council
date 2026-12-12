@@ -1,14 +1,18 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Sidebar from './components/Sidebar';
 import ChatInterface from './components/ChatInterface';
 import { api } from './api';
 import TopBar from './components/TopBar';
+import CouncilBar from './components/CouncilBar';
+import SettingsModal from './components/SettingsModal';
+import { checkCouncil, councilBody, indexModels, newId, presetToCouncil } from './councilState';
 import { CurrencyContext } from './costs';
 import { applyEvent, newAssistantMessage } from './liveReducer';
 import './App.css';
 
 const FLUSH_FALLBACK_MS = 100;
 const CURRENCY_KEY = 'council.currency';
+const THEME_KEY = 'council.theme';
 
 function App() {
   const [conversations, setConversations] = useState([]);
@@ -17,13 +21,15 @@ function App() {
   // The conversation being streamed; kept apart so switching tabs never mixes events.
   const [liveConv, setLiveConv] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [currency, setCurrency] = useState(() => {
-    try {
-      return localStorage.getItem(CURRENCY_KEY) === 'PLN' ? 'PLN' : 'USD';
-    } catch {
-      return 'USD';
-    }
-  });
+  const [settings, setSettings] = useState(null);
+  const [modelsInfo, setModelsInfo] = useState(null); // {key_mode, models}
+  const [council, setCouncil] = useState(null); // active council for the next question
+  const [activePresetId, setActivePresetId] = useState(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sendError, setSendError] = useState(null);
+  const [systemDark, setSystemDark] = useState(
+    () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
+  );
   const [exchange, setExchange] = useState(null);
   const [rateReady, setRateReady] = useState(false);
   const [refreshingRate, setRefreshingRate] = useState(false);
@@ -36,6 +42,8 @@ function App() {
   const timerRef = useRef(null);
   const refetchTimerRef = useRef(null);
   const currentIdRef = useRef(null);
+  const settingsReqRef = useRef(0); // counter: only the latest settings PUT response is applied
+  const sentIdsRef = useRef(new Set()); // conversations that got a send in this session
 
   const loadConversations = useCallback(async () => {
     try {
@@ -53,6 +61,140 @@ function App() {
       console.error('Failed to load usage summary:', error);
     }
   }, []);
+
+  const loadModels = useCallback(async () => {
+    try {
+      setModelsInfo(await api.getModels());
+    } catch (error) {
+      console.error('Failed to load models:', error);
+    }
+  }, []);
+
+  // Settings: initialise the active council from the default preset; migrate the old
+  // localStorage currency once.
+  useEffect(() => {
+    let stale = false;
+    api
+      .getSettings()
+      .then((s) => {
+        if (stale) return;
+        setSettings(s);
+        const preset = s.presets.find((p) => p.id === s.default_preset_id) || s.presets[0] || null;
+        setCouncil(preset ? presetToCouncil(preset) : { members: [], chairman: null });
+        setActivePresetId(preset?.id ?? null);
+
+        let legacy = null;
+        try {
+          legacy = localStorage.getItem(CURRENCY_KEY);
+        } catch {
+          // storage unavailable
+        }
+        if (legacy === null) return;
+        const forget = () => {
+          try {
+            localStorage.removeItem(CURRENCY_KEY);
+          } catch {
+            // ignore
+          }
+        };
+        if ((legacy !== 'USD' && legacy !== 'PLN') || legacy === s.currency) {
+          forget();
+          return;
+        }
+        api
+          .updateSettings({ currency: legacy })
+          .then((next) => {
+            if (!stale) setSettings(next);
+            forget();
+          })
+          .catch((error) => console.error('Failed to migrate currency:', error));
+      })
+      .catch((error) => console.error('Failed to load settings:', error));
+    loadModels();
+    return () => {
+      stale = true;
+    };
+  }, [loadModels]);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!mq) return undefined;
+    const onChange = (e) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // theme null = follow the system until the user toggles
+  const theme = settings?.theme ?? (systemDark ? 'dark' : 'light');
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  // Mirror an explicit theme for the pre-paint script in index.html (no wrong-theme flash).
+  // settings.json stays the source of truth.
+  const savedTheme = settings ? settings.theme : undefined;
+  useEffect(() => {
+    if (savedTheme === undefined) return;
+    try {
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        localStorage.setItem(THEME_KEY, savedTheme);
+      } else {
+        localStorage.removeItem(THEME_KEY);
+      }
+    } catch {
+      // storage unavailable
+    }
+  }, [savedTheme]);
+
+  // PUT with a request counter: the response replaces settings only if no newer PUT started.
+  const putSettings = useCallback(async (patch) => {
+    const req = ++settingsReqRef.current;
+    const next = await api.updateSettings(patch);
+    if (req === settingsReqRef.current) setSettings(next);
+    return next;
+  }, []);
+
+  const saveSettings = useCallback(async (patch) => {
+    const next = await putSettings(patch);
+    setActivePresetId((prev) => (prev && next.presets.some((p) => p.id === prev) ? prev : null));
+    return next;
+  }, [putSettings]);
+
+  const handleToggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setSettings((prev) => (prev ? { ...prev, theme: next } : prev));
+    putSettings({ theme: next }).catch((error) => console.error('Failed to save theme:', error));
+  };
+
+  const handleSavePreset = async (name, overwriteId) => {
+    const body = councilBody(council);
+    if (!body.chairman) throw new Error('Choose a chairman first.');
+    const presets = settings.presets;
+    let id = overwriteId;
+    let next;
+    if (overwriteId) {
+      next = presets.map((p) => (p.id === overwriteId ? { ...p, ...body } : p));
+    } else {
+      id = newId('p');
+      next = [...presets, { id, name, ...body }];
+    }
+    const patch = { presets: next };
+    if (!settings.default_preset_id) patch.default_preset_id = id;
+    const saved = await saveSettings(patch);
+    const found = saved.presets.find((p) => p.id === id) || saved.presets.find((p) => p.name === name);
+    setActivePresetId(found?.id ?? null);
+  };
+
+  const changeCouncil = (next) => {
+    setSendError(null);
+    setCouncil(next);
+  };
+
+  const handleSelectPreset = (preset) => {
+    setSendError(null);
+    setCouncil(presetToCouncil(preset));
+    setActivePresetId(preset.id);
+  };
 
   // On mount the backend fetches the current rate (POST, ~5 s NBP timeout); the input
   // stays disabled until that settles. If it fails, fall back to the stored rate (GET).
@@ -142,6 +284,23 @@ function App() {
   );
 
   const handleNewConversation = async () => {
+    // Reuse an empty conversation instead of creating another one. The list
+    // may lag behind (sends are reloaded later), so ids that are streaming or
+    // hold live/loaded messages are treated as non-empty.
+    const busy = new Set(sentIdsRef.current);
+    if (liveConv && liveConv.messages?.length) busy.add(liveConv.id);
+    if (isLoading && streamIdRef.current) busy.add(streamIdRef.current);
+    if (fetchedConversation && fetchedConversation.messages?.length) {
+      busy.add(fetchedConversation.id);
+    }
+    const isEmpty = (c) => c.message_count === 0 && !busy.has(c.id);
+    const current = conversations.find((c) => c.id === currentConversationId);
+    const reusable = current && isEmpty(current) ? current : conversations.find(isEmpty);
+    setSendError(null);
+    if (reusable) {
+      setCurrentConversationId(reusable.id);
+      return;
+    }
     try {
       const newConv = await api.createConversation();
       setConversations((prev) => [
@@ -155,6 +314,7 @@ function App() {
   };
 
   const handleSelectConversation = (id) => {
+    setSendError(null);
     setCurrentConversationId(id);
   };
 
@@ -198,14 +358,33 @@ function App() {
     }
   };
 
+  const currency = settings?.currency === 'PLN' ? 'PLN' : 'USD';
   const handleCurrencyChange = (c) => {
-    setCurrency(c);
-    try {
-      localStorage.setItem(CURRENCY_KEY, c);
-    } catch {
-      // storage unavailable - keep in memory only
-    }
+    setSettings((prev) => (prev ? { ...prev, currency: c } : prev));
+    putSettings({ currency: c }).catch((error) => console.error('Failed to save currency:', error));
   };
+
+  const handleDeleteConversation = async (id) => {
+    try {
+      await api.deleteConversation(id);
+    } catch (error) {
+      console.error('Failed to delete conversation:', error);
+      setSendError(`Failed to delete conversation: ${error.message || 'unknown error'}`);
+      return;
+    }
+    sentIdsRef.current.delete(id);
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+    if (currentIdRef.current === id) {
+      setCurrentConversationId(null);
+      setFetchedConversation(null);
+    }
+    setLiveConv((prev) => (prev && prev.id === id ? null : prev));
+    loadSummary();
+  };
+
+  const modelIndex = useMemo(() => indexModels(modelsInfo?.models), [modelsInfo]);
+  const keyMode = modelsInfo?.key_mode ?? settings?.key_mode ?? 'openrouter';
+  const check = checkCouncil(council, modelIndex, keyMode, !!modelsInfo);
 
   const patchTitle = (id, title) => {
     setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)));
@@ -221,6 +400,10 @@ function App() {
     const convId = currentConversationId;
     const base = displayed && displayed.id === convId ? displayed : null;
     if (!base) return;
+    if (check.problem) return;
+    setSendError(null);
+    sentIdsRef.current.add(convId);
+    const sendCouncil = councilBody(council, check.members);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -248,21 +431,25 @@ function App() {
       }
       dispatchEvents([event]); // also records usage
       if (type === 'complete' || type === 'error') {
-        if (type === 'complete') loadConversations();
+        loadConversations();
         loadSummary();
       }
     };
 
     let result = null;
+    let rejected = false;
     try {
       result = await api.sendMessageStream(convId, content, onEvent, {
         signal: controller.signal,
+        council: sendCouncil,
       });
     } catch (error) {
       console.error('Failed to send message:', error);
       flushDeltas();
       if (!gotEvent) {
-        // Request failed before anything arrived: drop the optimistic pair
+        // Request failed before anything arrived (e.g. 400 {detail}): drop the optimistic pair
+        rejected = true;
+        setSendError(error.message || 'Failed to send message');
         setLiveConv((prev) =>
           prev && prev.id === convId
             ? { ...prev, messages: prev.messages.slice(0, -2) }
@@ -282,6 +469,10 @@ function App() {
     if (result === 'eof') {
       dispatchEvents([{ type: 'error', message: 'Connection closed unexpectedly' }]);
     }
+    // Terminal events reload on their own; cover every other outcome (Stop also
+    // reloads after 2 s, once the backend has saved).
+    if (result !== 'complete' && result !== 'error') loadConversations();
+    return rejected ? 'rejected' : result;
   };
 
   const rate = exchange?.rate ?? null;
@@ -297,6 +488,8 @@ function App() {
         currentConversationId={currentConversationId}
         onSelectConversation={handleSelectConversation}
         onNewConversation={handleNewConversation}
+        onDeleteConversation={handleDeleteConversation}
+        busyConversationId={isLoading ? streamIdRef.current : null}
       />
       <div className="main-column">
         <TopBar
@@ -306,6 +499,9 @@ function App() {
           refreshing={refreshingRate}
           onRefreshRate={handleRefreshRate}
           summary={summary}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
         <CurrencyContext.Provider value={currencyValue}>
           <ChatInterface
@@ -314,7 +510,37 @@ function App() {
             onStop={handleStop}
             isLoading={isLoading}
             inputDisabled={!rateReady}
+            blockReason={check.problem}
+            sendError={sendError}
+            councilBar={
+              <CouncilBar
+                council={council}
+                onChange={changeCouncil}
+                presets={settings?.presets ?? []}
+                activePresetId={activePresetId}
+                onSelectPreset={handleSelectPreset}
+                onSavePreset={handleSavePreset}
+                models={modelsInfo?.models ?? null}
+                modelIndex={modelIndex}
+                keyMode={keyMode}
+                personas={settings?.personas ?? []}
+                disabled={isLoading}
+              />
+            }
           />
+          {settingsOpen && settings && (
+            <SettingsModal
+              settings={settings}
+              onSave={saveSettings}
+              onClose={() => setSettingsOpen(false)}
+              models={modelsInfo?.models ?? null}
+              council={council}
+              activePresetId={activePresetId}
+              onLoadPreset={handleSelectPreset}
+              onKeyModeChanged={loadModels}
+              summary={summary}
+            />
+          )}
         </CurrencyContext.Provider>
       </div>
     </div>
