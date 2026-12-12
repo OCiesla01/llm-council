@@ -11,6 +11,8 @@ wheels/
 
 # Keys and secrets
 .env
+.env.*
+!.env.example
 
 # Data files
 data/

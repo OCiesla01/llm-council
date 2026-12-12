@@ -1,10 +1,65 @@
 """3-stage LLM Council orchestration."""
 
+import asyncio
 from typing import List, Dict, Any, Tuple, Optional
-from .openrouter import query_models_parallel, query_model, query_model_with_error
-from .config import COUNCIL_MEMBERS, CHAIRMAN, TITLE_MODEL
+from .providers import get_provider, collect, safe_error_message
+from .config import COUNCIL_MEMBERS, CHAIRMAN, TITLE_MODEL, model_timeout
 
 CHAIRMAN_MEMBER_ID = "chairman"
+
+
+async def query_member(
+    member: Dict[str, Any],
+    messages: List[Dict[str, str]],
+    timeout: Optional[float] = None
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Query one member (or the chairman / title model) through the provider registry.
+
+    Args:
+        member: Dict with 'provider' and 'model' (OpenRouter id)
+        messages: List of message dicts with 'role' and 'content'
+        timeout: Per-call timeout in seconds (defaults to the model's timeout)
+
+    Returns:
+        Tuple of (content or None, short safe error message or None)
+    """
+    provider, model, error = get_provider(member)
+    if error is None:
+        if timeout is None:
+            timeout = model_timeout(member["model"])
+        # Usage is collected but not stored yet (usage records come in stage 4)
+        content, _usage, error = await collect(provider, model, messages, timeout=timeout)
+        if error is None:
+            return content, None
+
+    print(f"Error querying {member.get('label') or member['model']}: {error}")
+    return None, error
+
+
+async def query_members_parallel(
+    members: List[Dict[str, Any]],
+    messages: List[Dict[str, str]]
+) -> List[Tuple[Optional[str], Optional[str]]]:
+    """
+    Query multiple members in parallel.
+
+    Every entry is an independent call, so the same model may appear more
+    than once. A failure in one call never affects the others.
+
+    Returns:
+        List aligned with `members` of (content or None, error or None)
+    """
+    results = await asyncio.gather(
+        *[query_member(member, messages) for member in members],
+        return_exceptions=True
+    )
+
+    # Keep results by position; turn unexpected exceptions into safe errors
+    return [
+        (None, safe_error_message(r)) if isinstance(r, BaseException) else r
+        for r in results
+    ]
 
 
 def _members_by_id(members: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -38,15 +93,15 @@ async def stage1_collect_responses(
     messages = [{"role": "user", "content": user_query}]
 
     # Query all members in parallel (one independent call per member)
-    responses = await query_models_parallel([m["model"] for m in members], messages)
+    responses = await query_members_parallel(members, messages)
 
     # Format results
     stage1_results = []
-    for member, (response, error) in zip(members, responses):
-        if response is not None:
+    for member, (content, error) in zip(members, responses):
+        if content is not None:
             stage1_results.append({
                 "member_id": member["id"],
-                "content": response.get('content') or '',
+                "content": content or '',
                 "error": None
             })
         else:
@@ -133,13 +188,13 @@ Now provide your evaluation and ranking:"""
 
     # Only members that answered Stage 1 rank, in council order
     rankers = [by_id[r['member_id']] for r in successful]
-    responses = await query_models_parallel([m["model"] for m in rankers], messages)
+    responses = await query_members_parallel(rankers, messages)
 
     # Format results
     stage2_results = []
-    for member, (response, error) in zip(rankers, responses):
-        if response is not None:
-            full_text = response.get('content') or ''
+    for member, (content, error) in zip(rankers, responses):
+        if content is not None:
+            full_text = content or ''
             stage2_results.append({
                 "member_id": member["id"],
                 "content": full_text,
@@ -218,9 +273,9 @@ Provide a clear, well-reasoned final answer that represents the council's collec
     messages = [{"role": "user", "content": chairman_prompt}]
 
     # Query the chairman model
-    response, error = await query_model_with_error(chairman["model"], messages)
+    content, error = await query_member(chairman, messages)
 
-    if response is None:
+    if content is None:
         # Chairman failure goes into the error field, not the content
         return {
             "member_id": CHAIRMAN_MEMBER_ID,
@@ -230,7 +285,7 @@ Provide a clear, well-reasoned final answer that represents the council's collec
 
     return {
         "member_id": CHAIRMAN_MEMBER_ID,
-        "content": response.get('content') or '',
+        "content": content or '',
         "error": None
     }
 
@@ -344,13 +399,13 @@ Title:"""
     messages = [{"role": "user", "content": title_prompt}]
 
     # Use a fast and cheap model for title generation
-    response = await query_model(TITLE_MODEL, messages, timeout=30.0)
+    content, _error = await query_member(TITLE_MODEL, messages, timeout=30.0)
 
-    if response is None:
+    if content is None:
         # Fallback to a generic title
         return "New Conversation"
 
-    title = (response.get('content') or 'New Conversation').strip()
+    title = (content or 'New Conversation').strip()
 
     # Clean up the title - remove quotes, limit length
     title = title.strip('"\'')

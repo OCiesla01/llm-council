@@ -6,12 +6,12 @@ import json
 import httpx
 import pytest
 
-from backend import council, openrouter, storage
+from backend import council, storage
 from backend.config import build_members
 
 
 MEMBERS = build_members(["a/same", "b/other", "a/same"])
-CHAIRMAN = {"provider": "openrouter", "model": "c/chair", "label": "chair"}
+CHAIRMAN = {"provider": "c", "model": "c/chair", "label": "chair"}
 
 
 def _ranking_text(order):
@@ -29,40 +29,40 @@ class FakeModels:
         self.chairman_error = chairman_error
         self.parallel_calls = []
 
-    async def query_models_parallel(self, models, messages):
+    async def query_members_parallel(self, members, messages):
         prompt = messages[-1]["content"]
         is_ranking = "FINAL RANKING:" in prompt
-        self.parallel_calls.append((list(models), prompt))
+        models = [m["model"] for m in members]
+        self.parallel_calls.append((models, prompt))
         results = []
         for i, model in enumerate(models):
             if is_ranking:
                 if i in self.stage2_fail_positions:
                     results.append((None, "HTTP 500 Internal Server Error"))
                 else:
-                    results.append(({"content": _ranking_text(["B", "A"])}, None))
+                    results.append((_ranking_text(["B", "A"]), None))
             else:
                 if i in self.stage1_fail_positions:
                     results.append((None, "Timeout"))
                 else:
-                    results.append(({"content": f"answer {i} from {model}"}, None))
+                    results.append((f"answer {i} from {model}", None))
         return results
 
-    async def query_model_with_error(self, model, messages, timeout=120.0):
+    async def query_member(self, member, messages, timeout=None):
+        # Single calls: the chairman and the title model
+        if "Generate a very short title" in messages[-1]["content"]:
+            return "Test Title", None
         if self.chairman_error:
             return None, self.chairman_error
-        return {"content": f"synthesis by {model}"}, None
-
-    async def query_model(self, model, messages, timeout=120.0):
-        return {"content": "Test Title"}
+        return f"synthesis by {member['model']}", None
 
 
 @pytest.fixture
 def fake(monkeypatch):
     def install(**kwargs):
         f = FakeModels(**kwargs)
-        monkeypatch.setattr(council, "query_models_parallel", f.query_models_parallel)
-        monkeypatch.setattr(council, "query_model_with_error", f.query_model_with_error)
-        monkeypatch.setattr(council, "query_model", f.query_model)
+        monkeypatch.setattr(council, "query_members_parallel", f.query_members_parallel)
+        monkeypatch.setattr(council, "query_member", f.query_member)
         return f
     return install
 
@@ -138,11 +138,11 @@ def test_chairman_prompt_uses_member_labels(fake, monkeypatch):
     fake()
     seen = {}
 
-    async def chairman_call(model, messages, timeout=120.0):
+    async def chairman_call(member, messages, timeout=None):
         seen["prompt"] = messages[-1]["content"]
-        return {"content": "ok"}, None
+        return "ok", None
 
-    monkeypatch.setattr(council, "query_model_with_error", chairman_call)
+    monkeypatch.setattr(council, "query_member", chairman_call)
     _run()
     assert "Model: same\n" in seen["prompt"]
     assert "Model: same #2\n" in seen["prompt"]
@@ -161,52 +161,71 @@ def test_all_stage1_fail_gives_empty_stage2(fake):
     assert s2 == [] and l2m == {}
 
 
-# --- openrouter helpers ---
+# --- member calls through the provider registry ---
 
 def test_parallel_results_by_position_with_duplicates(monkeypatch):
     calls = []
 
-    async def fake_query(model, messages, timeout=120.0):
-        calls.append(model)
+    async def fake_query(member, messages, timeout=None):
+        calls.append(member["model"])
         if len(calls) == 2:
             raise RuntimeError("boom")
-        return {"content": f"{model}-{len(calls)}"}, None
+        return f"{member['model']}-{len(calls)}", None
 
-    monkeypatch.setattr(openrouter, "query_model_with_error", fake_query)
-    results = asyncio.run(openrouter.query_models_parallel(["x/a", "x/a", "x/a"], []))
+    monkeypatch.setattr(council, "query_member", fake_query)
+    members = build_members(["x/a", "x/a", "x/a"])
+    results = asyncio.run(council.query_members_parallel(members, []))
     assert len(results) == 3
-    assert results[0][0]["content"] == "x/a-1"
+    assert results[0] == ("x/a-1", None)
     assert results[1] == (None, "RuntimeError")
-    assert results[2][0]["content"] == "x/a-3"
+    assert results[2] == ("x/a-3", None)
 
 
-def test_safe_error_message_never_contains_key():
-    secret = "sk-or-secret-value"
-    request = httpx.Request("POST", "https://example.invalid/v1", headers={"Authorization": f"Bearer {secret}"})
-    response = httpx.Response(401, request=request, text=f"bad key {secret}")
-    error = httpx.HTTPStatusError(f"401 for key {secret}", request=request, response=response)
-    message = openrouter.safe_error_message(error)
-    assert message == "HTTP 401 Unauthorized"
-    assert secret not in message
-    assert openrouter.safe_error_message(httpx.ReadTimeout("t", request=request)) == "Timeout"
+def test_query_members_through_registry_with_mock_transport(monkeypatch):
+    """Registry + collect + adapter with a mocked transport: no network access."""
+    from backend.providers.openai_compat import OpenAICompatProvider
 
-
-def test_query_model_with_error_on_mock_transport(monkeypatch):
-    """Provider behaviour with a mocked transport: no network access."""
     def handler(request):
-        assert request.headers["Authorization"].startswith("Bearer ")
-        if json.loads(request.content)["model"] == "bad/model":
+        assert request.headers["Authorization"] == "Bearer test-key"
+        model = json.loads(request.content)["model"]
+        if model == "bad/model":
             return httpx.Response(503, json={"error": "down"})
-        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+        body = (
+            'data: {"choices":[{"delta":{"content":"h"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"i"}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        openrouter.httpx, "AsyncClient",
-        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
-    )
-    results = asyncio.run(openrouter.query_models_parallel(["good/model", "bad/model"], [{"role": "user", "content": "x"}]))
-    assert results[0] == ({"content": "hi", "reasoning_details": None}, None)
-    assert results[1] == (None, "HTTP 503 Service Unavailable")
+    seen = []
+
+    def fake_get_provider(member, key_mode=None):
+        seen.append(member["model"])
+        provider = OpenAICompatProvider(
+            "https://example.invalid/v1", "test-key",
+            send_include_usage=False, transport=httpx.MockTransport(handler),
+        )
+        return provider, member["model"], None
+
+    monkeypatch.setattr(council, "get_provider", fake_get_provider)
+    members = build_members(["good/model", "bad/model"])
+    results = asyncio.run(council.query_members_parallel(members, [{"role": "user", "content": "x"}]))
+    assert results == [("hi", None), (None, "HTTP 503 Service Unavailable")]
+    assert seen == ["good/model", "bad/model"]
+
+
+def test_query_member_without_key_makes_no_call(monkeypatch):
+    from backend import config
+
+    monkeypatch.setattr(config, "KEY_MODE", "openrouter")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    async def must_not_run(*args, **kwargs):
+        raise AssertionError("no call expected")
+
+    monkeypatch.setattr(council, "collect", must_not_run)
+    member = build_members(["openai/gpt-x"])[0]
+    assert asyncio.run(council.query_member(member, [])) == (None, "No API key for openrouter")
 
 
 # --- SSE endpoint + persistence ---

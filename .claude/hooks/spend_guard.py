@@ -6,7 +6,7 @@ data = json.load(sys.stdin)
 cmd = str((data.get("tool_input") or {}).get("command", ""))
 
 PAID_HOSTS = re.compile(
-    r"openrouter\.ai|api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|api\.x\.ai",
+    r"openrouter\.ai|api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|api\.x\.ai|api\.deepseek\.com|api\.z\.ai|api\.moonshot\.ai",
     re.I,
 )
 if PAID_HOSTS.search(cmd):

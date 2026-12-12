@@ -12,6 +12,7 @@ import copy
 
 from . import storage
 from .config import COUNCIL_MEMBERS, CHAIRMAN
+from .providers import providers_status
 from .council import generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
 
 app = FastAPI(title="LLM Council API")
@@ -56,6 +57,12 @@ class Conversation(BaseModel):
 async def root():
     """Health check endpoint."""
     return {"status": "ok", "service": "LLM Council API"}
+
+
+@app.get("/api/providers/status")
+async def get_providers_status():
+    """Key mode and, per provider, whether its key is set (never key values)."""
+    return providers_status()
 
 
 @app.get("/api/conversations", response_model=List[ConversationMetadata])

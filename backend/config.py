@@ -1,13 +1,93 @@
 """Configuration for the LLM Council."""
 
 import os
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# OpenRouter API key
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+# Key mode: "openrouter" (one key for every model) or "direct" (one key per
+# provider, no mixing). Moves to data/settings.json in stage 5.
+KEY_MODES = ("openrouter", "direct")
+KEY_MODE = os.getenv("KEY_MODE", "openrouter").strip().lower()
+if KEY_MODE not in KEY_MODES:
+    print("Warning: KEY_MODE is invalid (expected openrouter or direct); using openrouter")
+    KEY_MODE = "openrouter"
+
+# Providers: env var holding the API key, OpenAI-compatible base URL and
+# whether to send stream_options.include_usage (needed for usage in a stream).
+# - openrouter always sends usage; include_usage is deprecated there
+# - zai: support for stream_options is unverified, so it is not sent
+# - anthropic uses its native Messages API (no OpenAI-compatible base URL)
+# Keys are read from the environment only and stay in backend memory.
+PROVIDERS: Dict[str, Dict[str, Any]] = {
+    "openrouter": {"env": "OPENROUTER_API_KEY", "base_url": "https://openrouter.ai/api/v1", "send_include_usage": False},
+    "openai": {"env": "OPENAI_API_KEY", "base_url": "https://api.openai.com/v1", "send_include_usage": True},
+    "anthropic": {"env": "ANTHROPIC_API_KEY", "base_url": None, "send_include_usage": False},
+    "google": {"env": "GOOGLE_API_KEY", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "send_include_usage": True},
+    "xai": {"env": "XAI_API_KEY", "base_url": "https://api.x.ai/v1", "send_include_usage": True},
+    "deepseek": {"env": "DEEPSEEK_API_KEY", "base_url": "https://api.deepseek.com", "send_include_usage": True},
+    "zai": {"env": "ZAI_API_KEY", "base_url": "https://api.z.ai/api/paas/v4", "send_include_usage": False},
+    "moonshot": {"env": "MOONSHOT_API_KEY", "base_url": "https://api.moonshot.ai/v1", "send_include_usage": True},
+}
+
+
+def get_api_key(provider: str) -> Optional[str]:
+    """API key for a provider from the environment, or None if unset or empty."""
+    info = PROVIDERS.get(provider)
+    if info is None:
+        return None
+    value = (os.getenv(info["env"]) or "").strip()
+    return value or None
+
+
+# OpenRouter id prefix -> provider (vendor) used in direct mode
+OPENROUTER_PREFIX_TO_PROVIDER = {
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "google": "google",
+    "x-ai": "xai",
+    "deepseek": "deepseek",
+    "z-ai": "zai",
+    "moonshotai": "moonshot",
+}
+
+
+def provider_for_model(model: str) -> str:
+    """Provider (vendor) for an OpenRouter model id, e.g. "x-ai/grok-4.7" -> "xai"."""
+    prefix = model.split("/", 1)[0]
+    return OPENROUTER_PREFIX_TO_PROVIDER.get(prefix, prefix)
+
+
+# Direct-mode model ids that differ from the part after "/" of the OpenRouter id.
+# The user verifies these in the direct-mode live check; they move to
+# data/models.json in stage 4.
+DIRECT_MODEL_IDS = {
+    "anthropic/claude-opus-5.5": "claude-opus-5-5",
+    "deepseek/deepseek-v4.1-flash-1017": "deepseek-flash",
+}
+
+
+def direct_model_id(openrouter_id: str) -> str:
+    """Model id for the provider's own API, derived from the OpenRouter id."""
+    if openrouter_id in DIRECT_MODEL_IDS:
+        return DIRECT_MODEL_IDS[openrouter_id]
+    return openrouter_id.split("/", 1)[-1]
+
+
+# Per-call timeout in seconds; reasoning models may get more (keys: OpenRouter ids)
+DEFAULT_TIMEOUT = 120.0
+MODEL_TIMEOUTS: Dict[str, float] = {}
+
+
+def model_timeout(model: str) -> float:
+    """Timeout for one call to a model (OpenRouter id)."""
+    return MODEL_TIMEOUTS.get(model, DEFAULT_TIMEOUT)
+
+
+# Anthropic Messages API requires max_tokens; per-model overrides use direct ids
+ANTHROPIC_MAX_TOKENS = 8192
+ANTHROPIC_MAX_TOKENS_BY_MODEL: Dict[str, int] = {}
 
 
 def default_label(model: str) -> str:
@@ -44,20 +124,20 @@ def make_member_labels(models: List[str]) -> List[str]:
     return labels
 
 
-def build_members(models: List[str], provider: str = "openrouter") -> List[Dict[str, Any]]:
+def build_members(models: List[str]) -> List[Dict[str, Any]]:
     """
     Build council members (ids m1..mN) from model identifiers.
 
     Args:
-        models: Model identifiers in council order (duplicates allowed)
-        provider: Provider name for every member
+        models: OpenRouter model identifiers in council order (duplicates allowed)
 
     Returns:
-        List of member dicts {id, provider, model, label}
+        List of member dicts {id, provider, model, label}; provider is the
+        vendor derived from the OpenRouter prefix
     """
     labels = make_member_labels(models)
     return [
-        {"id": f"m{i}", "provider": provider, "model": model, "label": label}
+        {"id": f"m{i}", "provider": provider_for_model(model), "model": model, "label": label}
         for i, (model, label) in enumerate(zip(models, labels), start=1)
     ]
 
@@ -75,16 +155,17 @@ COUNCIL_MEMBERS = build_members([
 
 # Chairman - synthesizes final response (its member_id in results is "chairman")
 CHAIRMAN = {
-    "provider": "openrouter",
+    "provider": "anthropic",
     "model": "anthropic/claude-opus-5.5",
     "label": default_label("anthropic/claude-opus-5.5"),
 }
 
 # Model used for conversation title generation (fast and cheap)
-TITLE_MODEL = "deepseek/deepseek-v4.1-flash-1017"
-
-# OpenRouter API endpoint
-OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+TITLE_MODEL = {
+    "provider": "deepseek",
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "label": default_label("deepseek/deepseek-v4.1-flash-1017"),
+}
 
 # Data directory for conversation storage
 DATA_DIR = "data/conversations"

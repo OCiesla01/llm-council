@@ -6,6 +6,10 @@ from backend.config import (
     default_label,
     COUNCIL_MEMBERS,
     CHAIRMAN,
+    TITLE_MODEL,
+    provider_for_model,
+    direct_model_id,
+    KEY_MODE,
 )
 
 
@@ -35,8 +39,8 @@ def test_labels_avoid_collision_with_existing_suffix():
 def test_build_members_allows_duplicates():
     members = build_members(["a/x", "a/x"])
     assert members == [
-        {"id": "m1", "provider": "openrouter", "model": "a/x", "label": "x"},
-        {"id": "m2", "provider": "openrouter", "model": "a/x", "label": "x #2"},
+        {"id": "m1", "provider": "a", "model": "a/x", "label": "x"},
+        {"id": "m2", "provider": "a", "model": "a/x", "label": "x #2"},
     ]
 
 
@@ -45,7 +49,27 @@ def test_default_council_shape():
     assert COUNCIL_MEMBERS[0]["model"] == "openai/gpt-6.2-sol"
     assert all(set(m) == {"id", "provider", "model", "label"} for m in COUNCIL_MEMBERS)
     assert CHAIRMAN == {
-        "provider": "openrouter",
+        "provider": "anthropic",
         "model": "anthropic/claude-opus-5.5",
         "label": "claude-opus-5.5",
     }
+    assert TITLE_MODEL["provider"] == "deepseek"
+
+
+def test_members_get_vendor_from_openrouter_prefix():
+    assert [m["provider"] for m in COUNCIL_MEMBERS] == [
+        "openai", "anthropic", "google", "xai", "deepseek", "zai", "moonshot",
+    ]
+    assert provider_for_model("unknown/model") == "unknown"
+
+
+def test_direct_model_id_default_and_overrides():
+    assert direct_model_id("openai/gpt-6.2-sol") == "gpt-6.2-sol"
+    assert direct_model_id("x-ai/grok-4.7") == "grok-4.7"
+    assert direct_model_id("anthropic/claude-opus-5.5") == "claude-opus-5-5"
+    assert direct_model_id("deepseek/deepseek-v4.1-flash-1017") == "deepseek-flash"
+    assert direct_model_id("plain") == "plain"
+
+
+def test_key_mode_is_valid():
+    assert KEY_MODE in ("openrouter", "direct")
