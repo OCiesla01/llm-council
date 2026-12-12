@@ -161,3 +161,41 @@
   background: #ccc;
   border-color: #ccc;
 }
+
+.stages-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+  font-size: 13px;
+  color: #666;
+}
+
+.stages-toggle {
+  background: none;
+  border: none;
+  color: #4a90e2;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.cancelled-badge {
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: #eee;
+  color: #666;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.stage-error {
+  color: #c0392b;
+  padding: 8px 0;
+}
+
+.stop-button {
+  background: #c0392b;
+}

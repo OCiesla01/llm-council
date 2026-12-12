@@ -40,7 +40,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
   - `safe_error_message(exc)`: short text such as "HTTP 429 ...", "Timeout", "Connection error"; never headers, URLs or bodies
   - `short_api_error(obj)`: keeps only an error code/type from an in-stream error object
   - `iter_sse_events(response)`: parses SSE into `(event, data)` pairs; skips comments (`: OPENROUTER PROCESSING`)
-  - `collect(provider, model, messages, system, timeout)`: drains a stream into `(text, usage, error)`; the timeout covers the whole call
+  - `collect(provider, model, messages, system, timeout, on_delta)`: drains a stream into `(text, usage, error)` inside `aclosing`; the timeout covers the whole call; `on_delta` gets every fragment as it arrives; cancellation propagates and closes the connection
 - `openai_compat.py` `OpenAICompatProvider(base_url, api_key, send_include_usage=...)`: one class for all OpenAI-format APIs (OpenRouter, OpenAI, Google's OpenAI endpoint, xAI, DeepSeek, Z.ai, Moonshot); reads `delta.content` only; a mid-stream `error` becomes a ProviderError
 - `anthropic.py` `AnthropicProvider`: Messages API; `ANTHROPIC_VERSION` header; system messages lifted to the top-level `system`; reads `text_delta` only; usage from `message_start` and `message_delta`
 - `registry.py`:
@@ -49,55 +49,88 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `__init__.py` re-exports `get_provider`, `providers_status`, `collect`, the event types and `safe_error_message`
 - **No mixed mode**: one key mode applies to the whole council; a direct-mode member never falls back to OpenRouter
 
-**`council.py`** - The Core Logic (works on members, results keyed by `member_id`)
-- `query_member(member, messages, timeout=None)`: resolves the provider via `get_provider`, calls `collect`; returns `(content or None, safe error or None)`. Usage is collected but not stored yet (stage 4).
-- `query_members_parallel(members, messages)`: `asyncio.gather()` over `query_member`; returns a list aligned with `members`; unexpected exceptions become safe errors
-- `stage1_collect_responses()`: Parallel queries to all members; entries `{member_id, content, error}`
-- `stage2_collect_rankings()`:
-  - Only members that answered Stage 1 rank; successful answers get bare labels "A, B, C, etc."
-  - Creates `label_to_member` mapping (e.g. `{"A": "m2"}`) for de-anonymization
-  - Prompts models to evaluate and rank (with strict format requirements)
-  - Returns tuple: (rankings_list, label_to_member_dict)
-  - Each ranking is `{member_id, content, parsed_ranking, error}`; `parsed_ranking` holds bare letters
-- `stage3_synthesize_final()`: Chairman synthesizes from successful responses + rankings; result has `member_id: "chairman"`
+**`council.py`** - pipeline steps (members, results keyed by `member_id`); the live run is in `run.py`
+- `query_member(member, messages, timeout=None, *, stage, emit)`: resolves the provider via `get_provider`, calls `collect` with `on_delta`; emits `member_delta` per fragment, then `member_complete` (with usage) or `member_error`; returns `(content or None, safe error or None)`
+- `query_members_parallel(members, messages, *, stage, emit)`: one explicit child task per member, `asyncio.wait` (not gather); on cancel every child is cancelled and awaited before the cancellation propagates; unexpected exceptions become safe errors
+- `count_successful(stage1)`, `build_history(messages)`: history is earlier user questions plus the final Stage 3 answers of **complete** exchanges only (no Stages 1-2; cancelled, failed and unanswered exchanges are left out)
+- `stage1_collect_responses(query, members, *, history, emit)`: every member answers, with the history; entries `{member_id, content, error}`
+- `build_stage2_plan(query, stage1, members, rng)`: no model calls; shuffles the successful answers (`rng` injectable for tests), labels them A, B, C, ...; returns `(rankers, label_to_member like {"A": "m2"}, messages)`. Only members that answered Stage 1 rank, in council order.
+- `stage2_run_rankings(rankers, messages, *, emit)`: the ranking calls; each entry `{member_id, content, parsed_ranking, error}`; `parsed_ranking` holds bare letters
+- `stage2_collect_rankings(...)`: plan + run in one call (skips under `MIN_ANSWERS_FOR_REVIEW` = 2 answers)
+- `stage3_synthesize_final(query, stage1, stage2, members, chairman, *, history, emit)`: chairman synthesizes from successful responses + rankings, with the history first; result has `member_id: "chairman"`
 - `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
 - `calculate_aggregate_rankings()`: Returns `[{member_id, avg_position, votes}]` sorted best first
+- `generate_conversation_title()`: title model, 30 s timeout; falls back to "New Conversation"
+
+**`run.py`** - one council run (stage 3)
+- `CouncilRun(conversation_id, user_query, members, chairman, *, history, generate_title)`: the whole pipeline runs in ONE asyncio task (`_main`), created with `asyncio.create_task` **outside** the response's anyio scope. A client disconnect does not cancel it directly.
+- **Single writer**: `_finalize` saves exactly one assistant message (`storage.add_assistant_message`) with status `complete`, `cancelled` or `error`, then sends the terminal event. A cancelled run sends none (the client is gone).
+- `_emit` is the only sink: it queues the event for the client (`events`, `None` = end of stream) and folds `member_*` events into the partial state, so a cancelled run saves the text that already arrived (`_entry` marks unfinished entries `error: "Cancelled"`).
+- `start()` starts the task (once) and registers it in `ACTIVE_RUNS` (strong refs by conversation id). `stop()` cancels it (idempotent; no-op after finalizing). `wait_closed()` waits until the message is saved and the stream ended.
+- `RunStreamResponse` (a `StreamingResponse`): `__call__` starts the run, sends, and in `finally` calls `stop()` and then `wait_closed()` under `anyio.move_on_after(CLOSE_TIMEOUT, shield=True)` (10 s). **Why this shape:** Stop is detected through Starlette 0.50's task-group disconnect branch, which relies on ASGI spec 2.3. If an uvicorn upgrade reports spec 2.4, Stop detection may break: re-test Stop after any uvicorn upgrade.
+- A new question in a conversation with a running run stops that run first and waits up to `CLOSE_TIMEOUT`.
+- Title: generated in its own task while the conversation title is still `DEFAULT_TITLE`; `title_complete` is emitted and the title is written in `_finalize` before the message is saved.
+- Stage 2 is skipped under 2 successful answers (`stage2_complete` with `metadata.skipped: true`; no `stage2_start`).
 
 **`storage.py`**
 - JSON-based conversation storage in `data/conversations/`
 - Each conversation: `{id, created_at, title, messages[]}`
-- Assistant messages contain: `{role, council, stage1, stage2, stage3, label_to_member, aggregate_rankings}`
+- `_lock` (RLock) wraps every read-modify-write (calls come from worker threads via `asyncio.to_thread`)
+- `_write_json`: temp file in the same directory, then `os.replace`, retried 3 times on PermissionError (Windows antivirus/indexer)
+- `add_user_message` runs when the request arrives, so the question is saved before the answer
+- Assistant messages, keys in stored order: `role, status ("complete"|"cancelled"|"error"), error, council, stage1, stage2, stage2_skipped, stage3, label_to_member, aggregate_rankings` (`build_assistant_message`)
 - `council` is the snapshot used for that message: `{members, chairman}`. Metadata is persisted, so it is visible after a page refresh.
+- `with_missing_answers(messages, run_active)`: used by GET conversation; a question with no saved answer (backend stopped) gets a crash placeholder (status error). The file is not changed. The last question is left alone while its run is active.
 
 **`main.py`**
 - FastAPI app with CORS enabled only for http://localhost:5173
 - GET `/api/providers/status`: `{key_mode, providers: [{provider, key_set}]}`; reports whether a key is set, never the value
-- Streaming endpoint only: POST `/api/conversations/{id}/message/stream` (SSE). The old non-streaming POST `/api/conversations/{id}/message` was removed.
-- Stage events carry metadata: `stage1_complete` has `council`; `stage2_complete` has `label_to_member` and `aggregate_rankings`
+- Streaming endpoint only: POST `/api/conversations/{id}/message/stream` (SSE, returns a `RunStreamResponse`). The old non-streaming endpoint was removed.
+- SSE frames: `data: {json}\n\n`. Event `type` values, in order:
+  - `stage1_start` (`metadata.council`)
+  - `member_delta` (`stage`, `member_id`, `text`), `member_complete` (`stage`, `member_id`, `usage` {input_tokens, output_tokens, cost}), `member_error` (`stage`, `member_id`, `message`); `stage` 1, 2 or 3; chairman `member_id` is `chairman`
+  - `stage1_complete` (`data`, `metadata.council`)
+  - `stage2_start` (`metadata.label_to_member`)
+  - `stage2_complete` (`data`, `metadata` {`label_to_member`, `aggregate_rankings`, `skipped`})
+  - `stage3_start`, `stage3_complete` (`data`)
+  - `title_complete` (`data.title`)
+  - `complete` (`status`) or `error` (`message`): terminal events; none after a cancel
 - Storage calls run via `asyncio.to_thread` so file I/O does not block the event loop
 
 ### Frontend Structure (`frontend/src/`)
 
 **`App.jsx`**
-- Main orchestration: manages conversations list and current conversation
-- Handles message sending and metadata storage
-- Metadata (`council`, `label_to_member`, `aggregate_rankings`) is stored on the assistant message, so it survives a page refresh
-- Handles old-format conversations (entries with `model`/`response`/`ranking` and no `council`) via `council.js`
+- `fetchedConversation` is the stored conversation; `liveConv` is the one being streamed (`displayed` picks one). `streamIdRef` makes sure events never land in another conversation.
+- Optimistic pair on send: the user message and an empty streaming assistant message; a request that fails before any event drops the pair
+- `member_delta` events are batched in `pendingDeltas` and flushed with `requestAnimationFrame` (100 ms `setTimeout` fallback, as rAF does not run in hidden tabs); other events flush the batch first to keep order
+- Stop: `AbortController.abort()`, then a local `local_cancel` event; the conversation list is reloaded 2 s later (the backend saves asynchronously)
+- A stream that closes without a terminal event becomes an `error` ("Connection closed unexpectedly")
+- `isLoading` disables the input until the stream ends (including the wait for the title); Stop replaces Send while streaming
+- Handles old-format conversations via `council.js`
+
+**`liveReducer.js`**
+- Pure `applyEvent(conv, event)`: returns a new conversation, never mutates. The last message is the streaming assistant message.
+- Live entries have `status` waiting / writing / done / error / cancelled; saved entries get one from `withStatus` (`error === "Cancelled"` -> cancelled)
 
 **`council.js`**
 - `resolveMember(council, memberId)`: finds a member (or the chairman) in the message's `council` snapshot
 - `describeEntry(entry, council)`: normalizes a stage entry to `{label, model, content, error}`; falls back to the legacy shape
+- `STATUS_TITLES`: tooltips of the status dots
 
 **`api.js`**
 - `API_BASE` is `http://127.0.0.1:8001` (must match `backend/main.py`)
+- `sendMessageStream(id, content, onEvent, {signal})`: parses the SSE stream; resolves `complete | error | aborted | eof`; network or HTTP failures reject
 
 **`components/ChatInterface.jsx`**
-- Multiline textarea (3 rows, resizable)
-- Enter to send, Shift+Enter for new line
+- Multiline textarea (3 rows, resizable), always visible; Enter to send, Shift+Enter for new line; Stop button while streaming
+- Stages 1-2 collapse once stage 3 is done; each message has a show/hide toggle
 - User messages wrapped in markdown-content class for padding
 
+**`components/StatusDot.jsx`**
+- Colored dot per member and status (small CSS in `StatusDot.css`)
+
 **`components/Stage1.jsx`**
-- Tab view of individual model responses
+- Tab view of individual model responses, a status dot per tab; text streams in live
 - ReactMarkdown rendering with markdown-content wrapper
 
 **`components/Stage2.jsx`**
@@ -131,7 +164,7 @@ The Stage 2 prompt is very specific to ensure parseable output:
 This strict format allows reliable parsing while still getting thoughtful evaluations.
 
 ### De-anonymization Strategy
-- Models receive: "Response A", "Response B", etc. (only successful Stage 1 answers get labels)
+- Models receive: "Response A", "Response B", etc. (only successful Stage 1 answers get labels, in shuffled order)
 - Backend creates mapping of bare letters to member ids: `{"A": "m2", "B": "m5"}`
 - Frontend resolves the member through the message's `council` snapshot and displays its label in **bold** for readability
 - Users see explanation that original evaluation used anonymous labels
@@ -140,7 +173,8 @@ This strict format allows reliable parsing while still getting thoughtful evalua
 ### Error Handling Philosophy
 - Continue with successful responses if some models fail (graceful degradation)
 - Never fail the entire request due to single model failure
-- Log errors but don't expose to user unless all models fail
+- Log errors (type names only) but don't expose to user unless all models fail
+- Cancelled runs are saved with what arrived (status `cancelled`)
 
 ### UI/UX Transparency
 - All raw outputs are inspectable via tabs
@@ -176,14 +210,15 @@ Council members and chairman are hardcoded in `backend/config.py`. The chairman 
 1. **Module Import Errors**: Always run backend as `python -m backend.main` from project root, not from backend directory
 2. **CORS Issues**: Frontend must match allowed origins in `main.py` CORS middleware
 3. **Ranking Parse Failures**: If models don't follow format, fallback regex extracts any "Response X" patterns in order
-4. **Old Conversations**: Conversations saved before stage 1 lack `council` and `label_to_member`; `council.js` falls back to the legacy shape
+4. **Old Conversations**: Conversations saved before stage 1 lack `council` and `label_to_member`; `council.js` falls back to the legacy shape. Messages without `status` count as complete.
 5. **Direct-mode model ids**: Not all vendor ids match the OpenRouter id suffix; add an override to `DIRECT_MODEL_IDS` when a call fails with a model-not-found error
 6. **Hooks**: `.claude/settings.json` calls Python 3.13 by its full path because `python` is not on PATH. The `tests_gate` hook calls `uv`, which is only on PATH after the Claude app restarts.
+7. **Stop and uvicorn**: see the `RunStreamResponse` note in `run.py`; a uvicorn upgrade needs a Stop check
+8. **Stop and billing**: Stop does not stop billing for every provider, and the usage of cancelled calls is not recorded yet (stage 4)
 
 ## Future Enhancement Ideas
 
 - Configurable council/chairman via UI instead of config file
-- Streaming responses instead of batch loading
 - Export conversations to markdown/PDF
 - Model performance analytics over time
 - Custom ranking criteria (not just accuracy/insight)
@@ -191,24 +226,28 @@ Council members and chairman are hardcoded in `backend/config.py`. The chairman 
 
 ## Testing Notes
 
-Tests live in `tests/`. Run `uv run pytest -q` from the repo root. Tests use mocks only; never add tests that call real providers.
+Tests live in `tests/` (110 tests). Run `uv run pytest -q` from the repo root. Tests use mocks only (mock streams, `httpx.MockTransport` for adapters, no network); never add tests that call real providers.
 
 ## Data Flow Summary
 
 ```
-User Query
+User Query (saved at once)
     ↓
-Stage 1: Parallel queries → [individual responses]
+CouncilRun (one task; cancel on Stop or disconnect; saves once)
     ↓
-Stage 2: Anonymize → Parallel ranking queries → [evaluations + parsed rankings]
+Stage 1: Parallel streamed queries (with history) → member_delta / member_complete / member_error
+    ↓
+Stage 2: Shuffle + label → parallel streamed ranking queries (skipped under 2 answers)
     ↓
 Aggregate Rankings Calculation → [sorted by avg position]
     ↓
-Stage 3: Chairman synthesis with full context
+Stage 3: Chairman synthesis (streamed, with history and full context)
     ↓
-Return (SSE events): stage1/2/3 results, with council, label_to_member and aggregate_rankings in metadata
+Title (if still default) → saved assistant message (complete | cancelled | error)
     ↓
-Frontend: Display with tabs + validation UI
+SSE events: stage_* and member_* events, then complete | error
+    ↓
+Frontend: live reducer + batched deltas, status dots, collapse
 ```
 
 The entire flow is async/parallel where possible to minimize latency.

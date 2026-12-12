@@ -332,3 +332,124 @@ def test_collect_total_timeout_closes_stream():
     provider = FakeProvider([Delta("a")] * 100, delay=0.05)
     assert asyncio.run(collect(provider, "m", USER, timeout=0.2)) == (None, None, "Timeout")
     assert provider.closed
+
+
+def test_collect_on_delta_receives_fragments_in_order():
+    seen = []
+    provider = FakeProvider([Delta("a"), Delta("b"), Usage(1, 2)])
+    text, _usage, error = asyncio.run(collect(provider, "m", USER, on_delta=seen.append))
+    assert (text, error) == ("ab", None)
+    assert seen == ["a", "b"]
+
+
+# --- cancellation on real adapters (MockTransport stream that blocks) ---
+
+class _BlockingStream(httpx.AsyncByteStream):
+    """Sends one chunk, then blocks like a slow model; records aclose()."""
+
+    def __init__(self, first_chunk):
+        self.first_chunk = first_chunk
+        self.closed = False
+
+    async def __aiter__(self):
+        yield self.first_chunk.encode()
+        await asyncio.Event().wait()
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _cancel_mid_stream(make_provider, first_chunk):
+    body = _BlockingStream(first_chunk)
+
+    def handler(request):
+        return httpx.Response(200, stream=body, headers={"content-type": "text/event-stream"})
+
+    provider = make_provider(httpx.MockTransport(handler))
+
+    async def go():
+        got_delta = asyncio.Event()
+        seen = []
+
+        def on_delta(text):
+            seen.append(text)
+            got_delta.set()
+
+        task = asyncio.create_task(collect(provider, "m", USER, timeout=5.0, on_delta=on_delta))
+        await asyncio.wait_for(got_delta.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return seen
+
+    seen = asyncio.run(go())
+    return seen, body
+
+
+def test_openai_cancel_closes_response_stream():
+    seen, body = _cancel_mid_stream(
+        lambda transport: OpenAICompatProvider(
+            "https://example.invalid/v1", SECRET, send_include_usage=False, transport=transport
+        ),
+        'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+    )
+    assert seen == ["partial"]
+    assert body.closed
+
+
+def test_anthropic_cancel_closes_response_stream():
+    seen, body = _cancel_mid_stream(
+        lambda transport: AnthropicProvider(SECRET, transport=transport),
+        'event: content_block_delta\n'
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}\n\n',
+    )
+    assert seen == ["partial"]
+    assert body.closed
+
+
+def _sse_parser_closed_on_break(monkeypatch, module, provider, body):
+    """The SSE parser must be closed when the adapter breaks out early."""
+    from backend.providers import base
+
+    closed = []
+
+    async def tracking(response):
+        try:
+            async for item in base.iter_sse_events(response):
+                yield item
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(module, "iter_sse_events", tracking)
+
+    async def go():
+        events = [e async for e in provider(Recorder(body)).stream("m", USER, timeout=5.0)]
+        # Checked inside the loop: asyncio.run would finalize it later anyway
+        return events, list(closed)
+
+    return asyncio.run(go())
+
+
+def test_openai_done_closes_sse_parser(monkeypatch):
+    from backend.providers import openai_compat
+
+    events, closed = _sse_parser_closed_on_break(
+        monkeypatch, openai_compat, _openai,
+        _sse({"choices": [{"delta": {"content": "hi"}}]}, "data: [DONE]\n\n",
+             {"choices": [{"delta": {"content": "never"}}]}),
+    )
+    assert _text(events) == "hi"
+    assert closed == [True]
+
+
+def test_anthropic_message_stop_closes_sse_parser(monkeypatch):
+    from backend.providers import anthropic
+
+    events, closed = _sse_parser_closed_on_break(
+        monkeypatch, anthropic, _anthropic,
+        _sse({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}},
+             {"type": "message_stop"},
+             {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "never"}}),
+    )
+    assert _text(events) == "hi"
+    assert closed == [True]

@@ -1,65 +1,141 @@
 """3-stage LLM Council orchestration."""
 
 import asyncio
-from typing import List, Dict, Any, Tuple, Optional
+import random
+from typing import List, Dict, Any, Tuple, Optional, Callable
 from .providers import get_provider, collect, safe_error_message
 from .config import COUNCIL_MEMBERS, CHAIRMAN, TITLE_MODEL, model_timeout
 
 CHAIRMAN_MEMBER_ID = "chairman"
 
+# Stage 2 needs at least this many successful Stage 1 answers (spec)
+MIN_ANSWERS_FOR_REVIEW = 2
+
+# Receives stream events (dicts with a "type" key); must not block
+Emit = Callable[[Dict[str, Any]], None]
+
+
+def usage_to_dict(usage: Any) -> Optional[Dict[str, Any]]:
+    """Usage for events: tokens and cost only, never the raw provider object."""
+    if usage is None:
+        return None
+    return {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cost": usage.cost,
+    }
+
 
 async def query_member(
     member: Dict[str, Any],
     messages: List[Dict[str, str]],
-    timeout: Optional[float] = None
+    timeout: Optional[float] = None,
+    *,
+    stage: Optional[int] = None,
+    emit: Optional[Emit] = None
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Query one member (or the chairman / title model) through the provider registry.
 
     Args:
-        member: Dict with 'provider' and 'model' (OpenRouter id)
+        member: Dict with 'provider' and 'model' (OpenRouter id); 'id' for
+            council members (the chairman has none and uses "chairman")
         messages: List of message dicts with 'role' and 'content'
         timeout: Per-call timeout in seconds (defaults to the model's timeout)
+        stage: Stage number put on emitted events
+        emit: If set, receives member_delta for every text fragment and then
+            member_complete or member_error
 
     Returns:
         Tuple of (content or None, short safe error message or None)
     """
+    member_id = member.get("id", CHAIRMAN_MEMBER_ID)
+
+    on_delta = None
+    if emit is not None:
+        def on_delta(text: str) -> None:
+            emit({"type": "member_delta", "stage": stage, "member_id": member_id, "text": text})
+
     provider, model, error = get_provider(member)
     if error is None:
         if timeout is None:
             timeout = model_timeout(member["model"])
-        # Usage is collected but not stored yet (usage records come in stage 4)
-        content, _usage, error = await collect(provider, model, messages, timeout=timeout)
+        # Usage goes to member_complete; usage records come in stage 4
+        content, usage, error = await collect(
+            provider, model, messages, timeout=timeout, on_delta=on_delta
+        )
         if error is None:
+            if emit is not None:
+                emit({
+                    "type": "member_complete",
+                    "stage": stage,
+                    "member_id": member_id,
+                    "usage": usage_to_dict(usage),
+                })
             return content, None
 
     print(f"Error querying {member.get('label') or member['model']}: {error}")
+    if emit is not None:
+        emit({"type": "member_error", "stage": stage, "member_id": member_id, "message": error})
     return None, error
 
 
 async def query_members_parallel(
     members: List[Dict[str, Any]],
-    messages: List[Dict[str, str]]
+    messages: List[Dict[str, str]],
+    *,
+    stage: Optional[int] = None,
+    emit: Optional[Emit] = None
 ) -> List[Tuple[Optional[str], Optional[str]]]:
     """
     Query multiple members in parallel.
 
     Every entry is an independent call, so the same model may appear more
-    than once. A failure in one call never affects the others.
+    than once. A failure in one call never affects the others. If this
+    coroutine is cancelled, every call is cancelled and awaited (so its
+    connection is closed) before the cancellation propagates.
 
     Returns:
         List aligned with `members` of (content or None, error or None)
     """
-    results = await asyncio.gather(
-        *[query_member(member, messages) for member in members],
-        return_exceptions=True
-    )
+    tasks = [
+        asyncio.create_task(query_member(member, messages, stage=stage, emit=emit))
+        for member in members
+    ]
+    if not tasks:
+        return []
+
+    try:
+        await asyncio.wait(tasks)
+    except asyncio.CancelledError:
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks)
+        for task in tasks:
+            # Retrieve exceptions so none is reported as "never retrieved"
+            if not task.cancelled():
+                task.exception()
+        raise
 
     # Keep results by position; turn unexpected exceptions into safe errors
-    return [
-        (None, safe_error_message(r)) if isinstance(r, BaseException) else r
-        for r in results
-    ]
+    results = []
+    for member, task in zip(members, tasks):
+        if task.cancelled():
+            error = "Cancelled"
+        elif task.exception() is not None:
+            error = safe_error_message(task.exception())
+        else:
+            results.append(task.result())
+            continue
+        if emit is not None:
+            emit({
+                "type": "member_error",
+                "stage": stage,
+                "member_id": member.get("id", CHAIRMAN_MEMBER_ID),
+                "message": error,
+            })
+        results.append((None, error))
+    return results
 
 
 def _members_by_id(members: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -72,9 +148,47 @@ def _is_success(entry: Dict[str, Any]) -> bool:
     return entry.get("error") is None and entry.get("content") is not None
 
 
+def count_successful(stage1_results: List[Dict[str, Any]]) -> int:
+    """Number of Stage 1 entries that hold an answer."""
+    return sum(1 for r in stage1_results if _is_success(r))
+
+
+def build_history(conversation_messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """
+    Earlier exchanges of a conversation as chat messages for the next question.
+
+    Only user questions and final Stage 3 answers are passed (no Stages 1-2).
+    An exchange counts if its assistant message has status "complete" (or no
+    status: older messages) and a final answer. Cancelled or failed answers
+    and unanswered questions are left out.
+
+    Returns:
+        Alternating {"role": "user"} / {"role": "assistant"} messages
+    """
+    history: List[Dict[str, str]] = []
+    for question, answer in zip(conversation_messages, conversation_messages[1:]):
+        if question.get("role") != "user" or answer.get("role") != "assistant":
+            continue
+        if answer.get("status", "complete") != "complete":
+            continue
+        stage3 = answer.get("stage3")
+        if not isinstance(stage3, dict):
+            continue
+        # Messages saved before stage 1 used "response" instead of "content"
+        content = stage3.get("content") if "content" in stage3 else stage3.get("response")
+        if not isinstance(content, str) or not isinstance(question.get("content"), str):
+            continue
+        history.append({"role": "user", "content": question["content"]})
+        history.append({"role": "assistant", "content": content})
+    return history
+
+
 async def stage1_collect_responses(
     user_query: str,
-    members: Optional[List[Dict[str, Any]]] = None
+    members: Optional[List[Dict[str, Any]]] = None,
+    *,
+    history: Optional[List[Dict[str, str]]] = None,
+    emit: Optional[Emit] = None
 ) -> List[Dict[str, Any]]:
     """
     Stage 1: Collect individual responses from all council members.
@@ -82,6 +196,8 @@ async def stage1_collect_responses(
     Args:
         user_query: The user's question
         members: Council members (defaults to COUNCIL_MEMBERS)
+        history: Earlier exchanges of the conversation (see build_history)
+        emit: Receives member_* events with stage 1
 
     Returns:
         List aligned with `members` of dicts with 'member_id', 'content'
@@ -90,10 +206,10 @@ async def stage1_collect_responses(
     if members is None:
         members = COUNCIL_MEMBERS
 
-    messages = [{"role": "user", "content": user_query}]
+    messages = list(history or []) + [{"role": "user", "content": user_query}]
 
     # Query all members in parallel (one independent call per member)
-    responses = await query_members_parallel(members, messages)
+    responses = await query_members_parallel(members, messages, stage=1, emit=emit)
 
     # Format results
     stage1_results = []
@@ -114,43 +230,54 @@ async def stage1_collect_responses(
     return stage1_results
 
 
-async def stage2_collect_rankings(
+def build_stage2_plan(
     user_query: str,
     stage1_results: List[Dict[str, Any]],
-    members: Optional[List[Dict[str, Any]]] = None
-) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    members: Optional[List[Dict[str, Any]]] = None,
+    rng: Optional[random.Random] = None
+) -> Tuple[List[Dict[str, Any]], Dict[str, str], List[Dict[str, str]]]:
     """
-    Stage 2: Each member that answered in Stage 1 ranks the anonymized responses.
+    Prepare Stage 2 without calling any model.
+
+    Successful Stage 1 answers are shuffled, then labelled A, B, C, ... so a
+    label says nothing about council order.
 
     Args:
         user_query: The original user query
         stage1_results: Results from Stage 1 (in council order)
         members: Council members (defaults to COUNCIL_MEMBERS)
+        rng: Random generator for the shuffle (seeded in tests)
 
     Returns:
-        Tuple of (rankings list, label_to_member mapping like {"A": "m2"})
+        Tuple of (rankers in council order, label_to_member like {"A": "m2"},
+        messages for the ranking call)
     """
     if members is None:
         members = COUNCIL_MEMBERS
+    if rng is None:
+        rng = random.Random()
     by_id = _members_by_id(members)
 
-    # Only successful Stage 1 answers get labels, in council order
+    # Only successful Stage 1 answers get labels
     successful = [r for r in stage1_results if _is_success(r)]
     if not successful:
-        return [], {}
+        return [], {}, []
 
-    labels = [chr(65 + i) for i in range(len(successful))]  # A, B, C, ...
+    shuffled = list(successful)
+    rng.shuffle(shuffled)
+
+    labels = [chr(65 + i) for i in range(len(shuffled))]  # A, B, C, ...
 
     # Create mapping from label to member id
     label_to_member = {
         label: result['member_id']
-        for label, result in zip(labels, successful)
+        for label, result in zip(labels, shuffled)
     }
 
     # Build the ranking prompt
     responses_text = "\n\n".join([
         f"Response {label}:\n{result['content']}"
-        for label, result in zip(labels, successful)
+        for label, result in zip(labels, shuffled)
     ])
 
     ranking_prompt = f"""You are evaluating different responses to the following question:
@@ -188,7 +315,23 @@ Now provide your evaluation and ranking:"""
 
     # Only members that answered Stage 1 rank, in council order
     rankers = [by_id[r['member_id']] for r in successful]
-    responses = await query_members_parallel(rankers, messages)
+    return rankers, label_to_member, messages
+
+
+async def stage2_run_rankings(
+    rankers: List[Dict[str, Any]],
+    messages: List[Dict[str, str]],
+    *,
+    emit: Optional[Emit] = None
+) -> List[Dict[str, Any]]:
+    """
+    Stage 2 calls: every ranker evaluates the anonymized answers (no history).
+
+    Returns:
+        List aligned with `rankers` of dicts with 'member_id', 'content',
+        'parsed_ranking' and 'error'
+    """
+    responses = await query_members_parallel(rankers, messages, stage=2, emit=emit)
 
     # Format results
     stage2_results = []
@@ -209,6 +352,29 @@ Now provide your evaluation and ranking:"""
                 "error": error or "Request failed"
             })
 
+    return stage2_results
+
+
+async def stage2_collect_rankings(
+    user_query: str,
+    stage1_results: List[Dict[str, Any]],
+    members: Optional[List[Dict[str, Any]]] = None,
+    *,
+    rng: Optional[random.Random] = None,
+    emit: Optional[Emit] = None
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """
+    Stage 2: Each member that answered in Stage 1 ranks the anonymized responses.
+
+    Skipped (empty results) when fewer than MIN_ANSWERS_FOR_REVIEW answers exist.
+
+    Returns:
+        Tuple of (rankings list, label_to_member mapping like {"A": "m2"})
+    """
+    if count_successful(stage1_results) < MIN_ANSWERS_FOR_REVIEW:
+        return [], {}
+    rankers, label_to_member, messages = build_stage2_plan(user_query, stage1_results, members, rng)
+    stage2_results = await stage2_run_rankings(rankers, messages, emit=emit)
     return stage2_results, label_to_member
 
 
@@ -217,7 +383,10 @@ async def stage3_synthesize_final(
     stage1_results: List[Dict[str, Any]],
     stage2_results: List[Dict[str, Any]],
     members: Optional[List[Dict[str, Any]]] = None,
-    chairman: Optional[Dict[str, Any]] = None
+    chairman: Optional[Dict[str, Any]] = None,
+    *,
+    history: Optional[List[Dict[str, str]]] = None,
+    emit: Optional[Emit] = None
 ) -> Dict[str, Any]:
     """
     Stage 3: Chairman synthesizes final response.
@@ -228,6 +397,8 @@ async def stage3_synthesize_final(
         stage2_results: Rankings from Stage 2
         members: Council members (defaults to COUNCIL_MEMBERS)
         chairman: Chairman config (defaults to CHAIRMAN)
+        history: Earlier exchanges, sent before the chairman prompt
+        emit: Receives member_* events with stage 3 and member_id "chairman"
 
     Returns:
         Dict with 'member_id' ("chairman"), 'content' and 'error' keys
@@ -270,10 +441,11 @@ Your task as Chairman is to synthesize all of this information into a single, co
 
 Provide a clear, well-reasoned final answer that represents the council's collective wisdom:"""
 
-    messages = [{"role": "user", "content": chairman_prompt}]
+    messages = list(history or []) + [{"role": "user", "content": chairman_prompt}]
 
-    # Query the chairman model
-    content, error = await query_member(chairman, messages)
+    # Query the chairman model (its id in results and events is "chairman")
+    chairman_member = {**chairman, "id": CHAIRMAN_MEMBER_ID}
+    content, error = await query_member(chairman_member, messages, stage=3, emit=emit)
 
     if content is None:
         # Chairman failure goes into the error field, not the content

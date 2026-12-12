@@ -1,42 +1,54 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { describeEntry } from '../council';
+import { describeEntry, entryStatus } from '../council';
+import StatusDot from './StatusDot';
 import './Stage1.css';
 
-export default function Stage1({ responses, council }) {
-  const [activeTab, setActiveTab] = useState(0);
+export default function Stage1({ responses, council, showTitle = true }) {
+  const [activeTab, setActiveTab] = useState(null); // selected member_id
 
   if (!responses || responses.length === 0) {
     return null;
   }
 
   const items = responses.map((r) => describeEntry(r, council));
-  const active = items[Math.min(activeTab, items.length - 1)];
+  const found = responses.findIndex((r, i) => (r.member_id ?? i) === activeTab);
+  const index = found >= 0 ? found : 0;
+  const active = items[index];
+  const status = entryStatus(responses[index]);
 
   return (
     <div className="stage stage1">
-      <h3 className="stage-title">Stage 1: Individual Responses</h3>
+      {showTitle && <h3 className="stage-title">Stage 1: Individual Responses</h3>}
 
       <div className="tabs">
-        {items.map((item, index) => (
+        {items.map((item, i) => (
           <button
-            key={index}
-            className={`tab ${activeTab === index ? 'active' : ''}`}
-            onClick={() => setActiveTab(index)}
+            key={i}
+            className={`tab ${index === i ? 'active' : ''}`}
+            onClick={() => setActiveTab(responses[i].member_id ?? i)}
           >
+            <StatusDot status={entryStatus(responses[i])} />
             {item.label}
-            {item.error ? ' (error)' : ''}
           </button>
         ))}
       </div>
 
       <div className="tab-content">
         <div className="model-name">{active.model}</div>
-        {active.error ? (
-          <div className="response-text">Error: {active.error}</div>
-        ) : (
+        {active.content && (
           <div className="response-text markdown-content">
-            <ReactMarkdown>{active.content || ''}</ReactMarkdown>
+            <ReactMarkdown>{active.content}</ReactMarkdown>
+          </div>
+        )}
+        {!active.content && !active.error && (
+          <div className="entry-note">
+            {status === 'waiting' ? 'Waiting...' : status === 'writing' ? 'Writing...' : ''}
+          </div>
+        )}
+        {active.error && (
+          <div className={`entry-note ${status === 'error' ? 'is-error' : ''}`}>
+            {status === 'cancelled' ? 'Cancelled' : `Error: ${active.error}`}
           </div>
         )}
       </div>

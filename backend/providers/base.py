@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Tuple, Union
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Protocol, Tuple, Union
 
 import httpx
 
@@ -127,12 +127,14 @@ async def collect(
     messages: List[Dict[str, Any]],
     system: Optional[str] = None,
     timeout: float = 120.0,
+    on_delta: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Optional[str], Optional[Usage], Optional[str]]:
     """
     Drain a provider stream into the full text.
 
     The timeout covers the whole call. Cancellation propagates and closes
-    the underlying connection.
+    the underlying connection. `on_delta` (sync) is called with every text
+    fragment as it arrives, e.g. to stream it to the browser.
 
     Returns:
         Tuple of (text or None, usage or None, short error or None).
@@ -145,6 +147,8 @@ async def collect(
             async for event in events:
                 if isinstance(event, Delta):
                     parts.append(event.text)
+                    if on_delta is not None:
+                        on_delta(event.text)
                 elif isinstance(event, Usage):
                     usage = event
                 elif isinstance(event, ProviderError):

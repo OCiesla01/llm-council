@@ -1,7 +1,7 @@
 # Project status
 
 ## Current stage
-Stage 3 - Token streaming
+Stage 4 - Costs
 
 ## Stages (from docs/DESIGN.pl.md, "Plan wdrożenia")
 | # | Stage | Done when | Status |
@@ -9,7 +9,7 @@ Stage 3 - Token streaming
 | 0 | Fork and run: clone, `uv sync`, `npm install`, OpenRouter key in .env (user), update model ids in config.py, compare spec's file table with current master | A question goes through all 3 stages in the unchanged app (user checks live) | done |
 | 1 | Core cleanup: members with ids instead of model keys; save label_to_member, aggregate_rankings and council; host 127.0.0.1; remove non-streaming endpoint | The same model can sit on the council twice; aggregate ranking visible after page refresh | done |
 | 2 | Provider layer: Provider interface, OpenAICompatProvider, AnthropicProvider, registry, key_mode, /api/providers/status | The same council answers in openrouter mode and in direct mode (user checks live) | done |
-| 3 | Token streaming: providers stream; member_delta/complete/error events; incremental rendering; Stop button | All stage-1 tabs write at once; Stop saves the partial result | todo |
+| 3 | Token streaming: providers stream; member_delta/complete/error events; incremental rendering; Stop button | All stage-1 tabs write at once; Stop saves the partial result | done |
 | 4 | Costs: usage reading, pricing.py, data/models.json, usage records, USD/PLN switch, NBP rate on start + refresh button, CostBadge, /api/usage/summary | Message total matches the provider dashboard within rounding (user checks) | todo |
 | 5 | Council in UI: settings.json, /api/settings, /api/models, Settings modal, light/dark theme, CouncilBar, presets | Council and chairman change without touching code | todo |
 | 6 | Personas: personas in settings, system prompt in stage 1, tab labels, persona names in the chairman prompt | Two members on the same model with different personas give clearly different answers (user checks) | todo |
@@ -17,20 +17,18 @@ Stage 3 - Token streaming
 Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 
 ## Open decisions
-- Stage 3/4 follow-ups from stage 2:
-  - `openai_compat.py`: the `[DONE]` break leaves `iter_sse_events` unclosed; wrap it in `aclosing`.
-  - Add a cancellation test on a real adapter stream with `httpx.MockTransport`.
-  - Z.ai usage in streaming is unverified (`include_usage` is off for zai).
-  - The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
+- Stage 3 follow-ups (fix before or during stage 4):
+  - `run.py` `_finalize` (~L257): a failing title update would prevent saving the answer; wrap it in its own try.
+  - Rare race on the `wait_for` timeout can store the messages in the order user1, user2, assistant1, assistant2.
+  - `Stage1.jsx` and `Stage2.jsx` tab buttons use `key={i}`; use `member_id`.
+  - The input stays disabled until the title arrives (up to 30 s).
+  - The usage of cancelled calls is unknown (stage 4 must handle it).
+  - Stop does not stop billing for every provider (e.g. Google, per OpenRouter docs).
+  - uvicorn: Stop detection relies on ASGI spec 2.3 (Starlette 0.50); re-test Stop after any uvicorn upgrade (spec 2.4 risk).
+- Z.ai usage in streaming is unverified (`include_usage` is off for zai).
+- The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
 - `npm audit` reports 18 vulnerabilities (1 critical) after npm install - fixing changes dependencies, needs user approval.
 - On Windows PowerShell use `npm.cmd` if script execution is disabled.
-- For stage 3 (streaming):
-  - SSE stream that closes cleanly without a `complete` or `error` event leaves `isLoading` true in the frontend.
-  - `App.jsx` mutates `lastMsg` in place.
-  - `title_task` is not awaited when the generator fails with an error.
-  - Lint error in `App.jsx`: a function is used before its declaration.
-  - Unused imports in `Sidebar.jsx`.
-  - `datetime.utcnow` is deprecated in `storage.py`.
 
 ## Decisions
 - Google in direct mode: use Google's OpenAI-compatible endpoint via OpenAICompatProvider (user, 2026-12-11). Fall back to a separate adapter only if usage reporting or streaming turns out incomplete; ask the user first.
@@ -69,3 +67,14 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - Hook interpreter fixed: hooks were not running before
   - 75 tests (mock streams only)
   - Live check passed (user): the council answers in openrouter mode and in direct mode
+- Stage 3: token streaming
+  - `CouncilRun` (`backend/run.py`): one task per question outside the request scope, cancelled on disconnect or Stop, saves exactly once (complete / cancelled / error)
+  - Stop saves the partial result (status `cancelled`)
+  - `member_delta`, `member_complete`, `member_error` events; live rendering with status dots and collapsible stages 1-2
+  - Follow-up questions with conversation history (complete exchanges only); title generated while the title is default
+  - Labels shuffled per run; stage 2 skipped under 2 answers (`stage2_skipped`)
+  - Crash placeholder shown for a question whose answer was never saved
+  - Storage: RLock around read-modify-write; atomic writes with retry on Windows
+  - `aclosing` for SSE parsers; adapter cancellation test with a mock transport, no network
+  - 110 tests (mocks only); `npm run build` and `npm run lint` pass
+  - Live check passed (user): all stage-1 tabs stream at once; Stop saves the partial result; history, collapse and status dots work

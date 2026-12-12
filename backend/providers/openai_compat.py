@@ -1,6 +1,7 @@
 """Adapter for any API in the OpenAI chat completions format (streaming)."""
 
 import json
+from contextlib import aclosing
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
@@ -83,31 +84,33 @@ class OpenAICompatProvider:
                     "POST", f"{self.base_url}/chat/completions", headers=headers, json=payload
                 ) as response:
                     response.raise_for_status()
-                    async for _event, data in iter_sse_events(response):
-                        if data.strip() == "[DONE]":
-                            break
-                        chunk = json.loads(data)
-                        if not isinstance(chunk, dict):
-                            continue
+                    # aclosing: the [DONE] break must close the SSE parser too
+                    async with aclosing(iter_sse_events(response)) as sse_events:
+                        async for _event, data in sse_events:
+                            if data.strip() == "[DONE]":
+                                break
+                            chunk = json.loads(data)
+                            if not isinstance(chunk, dict):
+                                continue
 
-                        # Mid-stream error (e.g. OpenRouter after HTTP 200)
-                        if chunk.get("error"):
-                            yield ProviderError(short_api_error(chunk["error"]))
-                            return
+                            # Mid-stream error (e.g. OpenRouter after HTTP 200)
+                            if chunk.get("error"):
+                                yield ProviderError(short_api_error(chunk["error"]))
+                                return
 
-                        # Usage arrives in a chunk with "choices": [], on the
-                        # last content chunk, or in an extra empty-delta chunk;
-                        # keep the last one seen.
-                        if isinstance(chunk.get("usage"), dict):
-                            usage_raw = chunk["usage"]
+                            # Usage arrives in a chunk with "choices": [], on the
+                            # last content chunk, or in an extra empty-delta chunk;
+                            # keep the last one seen.
+                            if isinstance(chunk.get("usage"), dict):
+                                usage_raw = chunk["usage"]
 
-                        choices = chunk.get("choices") or []
-                        if choices and isinstance(choices[0], dict):
-                            delta = choices[0].get("delta") or {}
-                            # Only content; reasoning_content and other fields are ignored
-                            text = delta.get("content") if isinstance(delta, dict) else None
-                            if isinstance(text, str) and text:
-                                yield Delta(text)
+                            choices = chunk.get("choices") or []
+                            if choices and isinstance(choices[0], dict):
+                                delta = choices[0].get("delta") or {}
+                                # Only content; reasoning_content and other fields are ignored
+                                text = delta.get("content") if isinstance(delta, dict) else None
+                                if isinstance(text, str) and text:
+                                    yield Delta(text)
         except Exception as e:
             yield ProviderError(safe_error_message(e))
             return

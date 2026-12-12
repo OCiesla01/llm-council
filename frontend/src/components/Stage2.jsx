@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { describeEntry, resolveMember } from '../council';
+import { describeEntry, resolveMember, entryStatus } from '../council';
+import StatusDot from './StatusDot';
 import './Stage2.css';
 
 // Replace "Response X" with the member label (bold). Needs label_to_member.
@@ -12,24 +13,44 @@ function deAnonymizeText(text, labelToMember, council) {
   });
 }
 
-export default function Stage2({ rankings, council, labelToMember, aggregateRankings }) {
-  const [activeTab, setActiveTab] = useState(0);
+export default function Stage2({
+  rankings,
+  council,
+  labelToMember,
+  aggregateRankings,
+  skipped = false,
+  showTitle = true,
+}) {
+  const [activeTab, setActiveTab] = useState(null); // selected member_id
+
+  if (skipped) {
+    return (
+      <div className="stage stage2">
+        {showTitle && <h3 className="stage-title">Stage 2: Peer Rankings</h3>}
+        <div className="entry-note">Stage 2 skipped - fewer than 2 answers</div>
+      </div>
+    );
+  }
 
   if (!rankings || rankings.length === 0) {
     return null;
   }
 
   const items = rankings.map((r) => describeEntry(r, council));
-  const index = Math.min(activeTab, items.length - 1);
+  const found = rankings.findIndex((r, i) => (r.member_id ?? i) === activeTab);
+  const index = found >= 0 ? found : 0;
   const active = items[index];
   const parsed = rankings[index].parsed_ranking;
+  const status = entryStatus(rankings[index]);
+  const unparsed =
+    status === 'done' && !!active.content && Array.isArray(parsed) && parsed.length === 0;
 
   const letterLabel = (letter) =>
     resolveMember(council, labelToMember?.[letter])?.label || letter;
 
   return (
     <div className="stage stage2">
-      <h3 className="stage-title">Stage 2: Peer Rankings</h3>
+      {showTitle && <h3 className="stage-title">Stage 2: Peer Rankings</h3>}
 
       <h4>Raw Evaluations</h4>
       <p className="stage-description">
@@ -41,24 +62,37 @@ export default function Stage2({ rankings, council, labelToMember, aggregateRank
         {items.map((item, i) => (
           <button
             key={i}
-            className={`tab ${activeTab === i ? 'active' : ''}`}
-            onClick={() => setActiveTab(i)}
+            className={`tab ${index === i ? 'active' : ''}`}
+            onClick={() => setActiveTab(rankings[i].member_id ?? i)}
           >
+            <StatusDot status={entryStatus(rankings[i])} />
             {item.label}
-            {item.error ? ' (error)' : ''}
           </button>
         ))}
       </div>
 
       <div className="tab-content">
         <div className="ranking-model">{active.model}</div>
-        {active.error ? (
-          <div className="ranking-content">Error: {active.error}</div>
-        ) : (
+        {active.content && (
           <div className="ranking-content markdown-content">
             <ReactMarkdown>
-              {deAnonymizeText(active.content || '', labelToMember, council)}
+              {deAnonymizeText(active.content, labelToMember, council)}
             </ReactMarkdown>
+          </div>
+        )}
+        {!active.content && !active.error && (
+          <div className="entry-note">
+            {status === 'waiting' ? 'Waiting...' : status === 'writing' ? 'Writing...' : ''}
+          </div>
+        )}
+        {active.error && (
+          <div className={`entry-note ${status === 'error' ? 'is-error' : ''}`}>
+            {status === 'cancelled' ? 'Cancelled' : `Error: ${active.error}`}
+          </div>
+        )}
+        {unparsed && (
+          <div className="entry-note is-error">
+            Ranking could not be parsed - excluded from the average
           </div>
         )}
 

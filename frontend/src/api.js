@@ -48,56 +48,72 @@ export const api = {
 
   /**
    * Send a message and receive streaming updates.
-   * @param {string} conversationId - The conversation ID
-   * @param {string} content - The message content
-   * @param {function} onEvent - Callback function for each event: (eventType, data) => void
-   * @returns {Promise<void>}
+   * @param {string} conversationId
+   * @param {string} content
+   * @param {function} onEvent - (eventType, event) => void
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<'complete'|'error'|'aborted'|'eof'>} how the stream ended;
+   *   'eof' means the connection closed without a terminal event.
+   *   Network/HTTP failures reject.
    */
-  async sendMessageStream(conversationId, content, onEvent) {
-    const response = await fetch(
-      `${API_BASE}/api/conversations/${conversationId}/message/stream`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ content }),
+  async sendMessageStream(conversationId, content, onEvent, { signal } = {}) {
+    let terminal = null;
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/conversations/${conversationId}/message/stream`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ content }),
+          signal,
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error('Failed to send message');
       }
-    );
 
-    if (!response.ok) {
-      throw new Error('Failed to send message');
-    }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    const processEvent = (raw) => {
-      for (const line of raw.split('\n')) {
-        if (line.startsWith('data: ')) {
-          try {
-            const event = JSON.parse(line.slice(6));
+      const processEvent = (raw) => {
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('data: ')) {
+            let event;
+            try {
+              event = JSON.parse(line.slice(6));
+            } catch (e) {
+              console.error('Failed to parse SSE event:', e);
+              continue;
+            }
+            if (event.type === 'complete' || event.type === 'error') {
+              terminal = event.type;
+            }
             onEvent(event.type, event);
-          } catch (e) {
-            console.error('Failed to parse SSE event:', e);
           }
         }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, '\n');
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop();
+        parts.forEach(processEvent);
       }
-    };
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      buffer = buffer.replace(/\r\n/g, '\n');
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop();
-      parts.forEach(processEvent);
+      buffer += decoder.decode();
+      if (buffer.trim()) processEvent(buffer.replace(/\r\n/g, '\n'));
+    } catch (e) {
+      if (e?.name === 'AbortError' || signal?.aborted) return 'aborted';
+      throw e;
     }
-
-    buffer += decoder.decode();
-    if (buffer.trim()) processEvent(buffer.replace(/\r\n/g, '\n'));
+    return terminal ?? 'eof';
   },
 };

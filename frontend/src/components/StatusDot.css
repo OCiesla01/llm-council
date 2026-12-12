@@ -1,0 +1,48 @@
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: #bbb;
+}
+
+.status-waiting {
+  background: transparent;
+  border: 1px solid #aaa;
+  box-sizing: border-box;
+}
+
+.status-writing {
+  background: #f5a623;
+  animation: status-pulse 1s ease-in-out infinite;
+}
+
+.status-done {
+  background: #2d8a2d;
+}
+
+.status-error {
+  background: #c0392b;
+}
+
+.status-cancelled {
+  background: #888;
+}
+
+@keyframes status-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.entry-note {
+  margin-top: 8px;
+  font-size: 13px;
+  color: #888;
+}
+
+.entry-note.is-error {
+  color: #c0392b;
+}

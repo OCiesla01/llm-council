@@ -1,51 +1,110 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import Sidebar from './components/Sidebar';
 import ChatInterface from './components/ChatInterface';
 import { api } from './api';
+import { applyEvent, newAssistantMessage } from './liveReducer';
 import './App.css';
+
+const FLUSH_FALLBACK_MS = 100;
 
 function App() {
   const [conversations, setConversations] = useState([]);
   const [currentConversationId, setCurrentConversationId] = useState(null);
-  const [currentConversation, setCurrentConversation] = useState(null);
+  const [fetchedConversation, setFetchedConversation] = useState(null);
+  // The conversation being streamed; kept apart so switching tabs never mixes events.
+  const [liveConv, setLiveConv] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
 
-  // Load conversations on mount
-  useEffect(() => {
-    loadConversations();
-  }, []);
+  const abortRef = useRef(null);
+  const streamIdRef = useRef(null); // id of the conversation being streamed
+  const pendingDeltas = useRef(new Map()); // "stage|member" -> {stage, member_id, text}
+  const rafRef = useRef(null);
+  const timerRef = useRef(null);
+  const refetchTimerRef = useRef(null);
 
-  // Load conversation details when selected
-  useEffect(() => {
-    if (currentConversationId) {
-      loadConversation(currentConversationId);
-    }
-  }, [currentConversationId]);
-
-  const loadConversations = async () => {
+  const loadConversations = useCallback(async () => {
     try {
       const convs = await api.listConversations();
       setConversations(convs);
     } catch (error) {
       console.error('Failed to load conversations:', error);
     }
-  };
+  }, []);
 
-  const loadConversation = async (id) => {
-    try {
-      const conv = await api.getConversation(id);
-      setCurrentConversation(conv);
-    } catch (error) {
-      console.error('Failed to load conversation:', error);
-    }
-  };
+  // Load conversations on mount
+  useEffect(() => {
+    loadConversations();
+    const refs = { rafRef, timerRef, refetchTimerRef };
+    return () => {
+      if (refs.rafRef.current !== null) cancelAnimationFrame(refs.rafRef.current);
+      clearTimeout(refs.timerRef.current);
+      clearTimeout(refs.refetchTimerRef.current);
+      refs.rafRef.current = null;
+      refs.timerRef.current = null;
+    };
+  }, [loadConversations]);
+
+  // Load conversation details when selected; ignore results of stale requests
+  useEffect(() => {
+    if (!currentConversationId) return undefined;
+    let stale = false;
+    api
+      .getConversation(currentConversationId)
+      .then((conv) => {
+        if (!stale && conv.id === currentConversationId) setFetchedConversation(conv);
+      })
+      .catch((error) => console.error('Failed to load conversation:', error));
+    return () => {
+      stale = true;
+    };
+  }, [currentConversationId]);
+
+  const dispatchEvents = useCallback((events) => {
+    const id = streamIdRef.current;
+    setLiveConv((prev) =>
+      prev && prev.id === id ? events.reduce(applyEvent, prev) : prev
+    );
+  }, []);
+
+  // Write buffered deltas to state in one update.
+  const flushDeltas = useCallback(() => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    rafRef.current = null;
+    timerRef.current = null;
+    if (pendingDeltas.current.size === 0) return;
+    const events = [...pendingDeltas.current.values()].map((d) => ({
+      type: 'member_delta',
+      ...d,
+    }));
+    pendingDeltas.current = new Map();
+    dispatchEvents(events);
+  }, [dispatchEvents]);
+
+  const queueDelta = useCallback(
+    (event) => {
+      const key = `${event.stage}|${event.member_id}`;
+      const prev = pendingDeltas.current.get(key);
+      pendingDeltas.current.set(key, {
+        stage: event.stage,
+        member_id: event.member_id,
+        text: (prev?.text || '') + (event.text || ''),
+      });
+      if (rafRef.current === null) {
+        rafRef.current = requestAnimationFrame(flushDeltas);
+        // rAF does not fire in hidden tabs
+        timerRef.current = setTimeout(flushDeltas, FLUSH_FALLBACK_MS);
+      }
+    },
+    [flushDeltas]
+  );
 
   const handleNewConversation = async () => {
     try {
       const newConv = await api.createConversation();
-      setConversations([
+      setConversations((prev) => [
         { id: newConv.id, created_at: newConv.created_at, message_count: 0 },
-        ...conversations,
+        ...prev,
       ]);
       setCurrentConversationId(newConv.id);
     } catch (error) {
@@ -57,141 +116,89 @@ function App() {
     setCurrentConversationId(id);
   };
 
+  const handleStop = () => {
+    if (!abortRef.current) return;
+    abortRef.current.abort();
+    flushDeltas();
+    dispatchEvents([{ type: 'local_cancel' }]);
+    setIsLoading(false);
+    // The backend saves the partial result asynchronously; refresh the list later.
+    clearTimeout(refetchTimerRef.current);
+    refetchTimerRef.current = setTimeout(loadConversations, 2000);
+  };
+
+  const patchTitle = (id, title) => {
+    setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)));
+    setFetchedConversation((prev) => (prev && prev.id === id ? { ...prev, title } : prev));
+    setLiveConv((prev) => (prev && prev.id === id ? { ...prev, title } : prev));
+  };
+
+  const displayed =
+    liveConv && liveConv.id === currentConversationId ? liveConv : fetchedConversation;
+
   const handleSendMessage = async (content) => {
-    if (!currentConversationId) return;
+    if (!currentConversationId || isLoading) return;
+    const convId = currentConversationId;
+    const base = displayed && displayed.id === convId ? displayed : null;
+    if (!base) return;
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    streamIdRef.current = convId;
+    pendingDeltas.current = new Map();
+    let gotEvent = false;
 
     setIsLoading(true);
+    // Optimistic user message + empty assistant message
+    setLiveConv({
+      ...base,
+      messages: [...base.messages, { role: 'user', content }, newAssistantMessage()],
+    });
+
+    const onEvent = (type, event) => {
+      if (controller.signal.aborted) return;
+      gotEvent = true;
+      if (type === 'member_delta') {
+        queueDelta(event);
+        return;
+      }
+      flushDeltas(); // keep order: pending text first
+      if (type === 'title_complete') {
+        if (event.data?.title) patchTitle(convId, event.data.title);
+        return;
+      }
+      dispatchEvents([event]);
+      if (type === 'complete') loadConversations();
+    };
+
+    let result = null;
     try {
-      // Optimistically add user message to UI
-      const userMessage = { role: 'user', content };
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, userMessage],
-      }));
-
-      // Create a partial assistant message that will be updated progressively
-      const assistantMessage = {
-        role: 'assistant',
-        stage1: null,
-        stage2: null,
-        stage3: null,
-        council: null,
-        label_to_member: null,
-        aggregate_rankings: null,
-        loading: {
-          stage1: false,
-          stage2: false,
-          stage3: false,
-        },
-      };
-
-      // Add the partial assistant message
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, assistantMessage],
-      }));
-
-      // Send message with streaming
-      await api.sendMessageStream(currentConversationId, content, (eventType, event) => {
-        switch (eventType) {
-          case 'stage1_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage1 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage1_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage1 = event.data;
-              lastMsg.council = event.metadata?.council ?? null;
-              lastMsg.loading.stage1 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage2 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage2 = event.data;
-              lastMsg.label_to_member = event.metadata?.label_to_member ?? null;
-              lastMsg.aggregate_rankings = event.metadata?.aggregate_rankings ?? null;
-              lastMsg.loading.stage2 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage3 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage3 = event.data;
-              lastMsg.loading.stage3 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'title_complete':
-            // Reload conversations to get updated title
-            loadConversations();
-            break;
-
-          case 'complete':
-            // Stream complete, reload conversations list
-            loadConversations();
-            setIsLoading(false);
-            break;
-
-          case 'error':
-            console.error('Stream error:', event.message);
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              messages[messages.length - 1] = {
-                ...lastMsg,
-                loading: { stage1: false, stage2: false, stage3: false },
-                error: event.message || 'Unknown error',
-              };
-              return { ...prev, messages };
-            });
-            setIsLoading(false);
-            break;
-
-          default:
-            console.log('Unknown event type:', eventType);
-        }
+      result = await api.sendMessageStream(convId, content, onEvent, {
+        signal: controller.signal,
       });
     } catch (error) {
       console.error('Failed to send message:', error);
-      // Remove optimistic messages on error
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: prev.messages.slice(0, -2),
-      }));
-      setIsLoading(false);
+      flushDeltas();
+      if (!gotEvent) {
+        // Request failed before anything arrived: drop the optimistic pair
+        setLiveConv((prev) =>
+          prev && prev.id === convId
+            ? { ...prev, messages: prev.messages.slice(0, -2) }
+            : prev
+        );
+      } else {
+        dispatchEvents([{ type: 'error', message: 'Connection lost' }]);
+      }
+    } finally {
+      flushDeltas();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsLoading(false);
+      }
+    }
+
+    if (result === 'eof') {
+      dispatchEvents([{ type: 'error', message: 'Connection closed unexpectedly' }]);
     }
   };
 
@@ -204,8 +211,9 @@ function App() {
         onNewConversation={handleNewConversation}
       />
       <ChatInterface
-        conversation={currentConversation}
+        conversation={displayed}
         onSendMessage={handleSendMessage}
+        onStop={handleStop}
         isLoading={isLoading}
       />
     </div>

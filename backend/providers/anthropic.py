@@ -1,6 +1,7 @@
 """Adapter for the native Anthropic Messages API (streaming)."""
 
 import json
+from contextlib import aclosing
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
@@ -86,29 +87,31 @@ class AnthropicProvider:
             async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
                 async with client.stream("POST", ANTHROPIC_API_URL, headers=headers, json=payload) as response:
                     response.raise_for_status()
-                    async for event_name, data in iter_sse_events(response):
-                        event = json.loads(data)
-                        if not isinstance(event, dict):
-                            continue
-                        kind = event.get("type") or event_name
+                    # aclosing: the message_stop break must close the SSE parser too
+                    async with aclosing(iter_sse_events(response)) as sse_events:
+                        async for event_name, data in sse_events:
+                            event = json.loads(data)
+                            if not isinstance(event, dict):
+                                continue
+                            kind = event.get("type") or event_name
 
-                        if kind == "message_start":
-                            usage = (event.get("message") or {}).get("usage") or {}
-                            usage_raw.update(usage)
-                        elif kind == "content_block_delta":
-                            delta = event.get("delta") or {}
-                            # Only text; thinking and other delta types are ignored
-                            if delta.get("type") == "text_delta" and delta.get("text"):
-                                yield Delta(delta["text"])
-                        elif kind == "message_delta":
-                            # Counts here are cumulative; the last one wins
-                            usage_raw.update(event.get("usage") or {})
-                        elif kind == "message_stop":
-                            break
-                        elif kind == "error":
-                            yield ProviderError(short_api_error(event.get("error")))
-                            return
-                        # ping and unknown event types are ignored
+                            if kind == "message_start":
+                                usage = (event.get("message") or {}).get("usage") or {}
+                                usage_raw.update(usage)
+                            elif kind == "content_block_delta":
+                                delta = event.get("delta") or {}
+                                # Only text; thinking and other delta types are ignored
+                                if delta.get("type") == "text_delta" and delta.get("text"):
+                                    yield Delta(delta["text"])
+                            elif kind == "message_delta":
+                                # Counts here are cumulative; the last one wins
+                                usage_raw.update(event.get("usage") or {})
+                            elif kind == "message_stop":
+                                break
+                            elif kind == "error":
+                                yield ProviderError(short_api_error(event.get("error")))
+                                return
+                            # ping and unknown event types are ignored
         except Exception as e:
             yield ProviderError(safe_error_message(e))
             return

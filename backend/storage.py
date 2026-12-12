@@ -2,10 +2,58 @@
 
 import json
 import os
-from datetime import datetime
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from .config import DATA_DIR
+
+DEFAULT_TITLE = "New Conversation"
+
+# Shown when a question has no saved answer and no run is active for it
+CRASH_ERROR = "No answer was saved (the backend stopped before finishing)"
+
+# Every read-modify-write holds this lock (writes come from worker threads)
+_lock = threading.RLock()
+
+# os.replace retries (Windows: antivirus/indexer may briefly hold the target)
+REPLACE_ATTEMPTS = 3
+REPLACE_RETRY_DELAY = 0.02
+
+
+def utc_now_iso() -> str:
+    """Current UTC time in the stored ISO format (no offset, as before)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+
+
+def _replace_with_retry(src: str, dst: str):
+    """os.replace, retried on PermissionError (runs in a worker thread, so sleep is fine)."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_RETRY_DELAY)
+
+
+def _write_json(path: str, data: Dict[str, Any]):
+    """Write JSON atomically: temp file in the same directory, then os.replace."""
+    directory = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(data, f, indent=2)
+        _replace_with_retry(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def ensure_data_dir():
@@ -32,15 +80,14 @@ def create_conversation(conversation_id: str) -> Dict[str, Any]:
 
     conversation = {
         "id": conversation_id,
-        "created_at": datetime.utcnow().isoformat(),
-        "title": "New Conversation",
+        "created_at": utc_now_iso(),
+        "title": DEFAULT_TITLE,
         "messages": []
     }
 
     # Save to file
-    path = get_conversation_path(conversation_id)
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    with _lock:
+        _write_json(get_conversation_path(conversation_id), conversation)
 
     return conversation
 
@@ -57,11 +104,12 @@ def get_conversation(conversation_id: str) -> Optional[Dict[str, Any]]:
     """
     path = get_conversation_path(conversation_id)
 
-    if not os.path.exists(path):
-        return None
+    with _lock:
+        if not os.path.exists(path):
+            return None
 
-    with open(path, 'r') as f:
-        return json.load(f)
+        with open(path, 'r') as f:
+            return json.load(f)
 
 
 def save_conversation(conversation: Dict[str, Any]):
@@ -73,9 +121,8 @@ def save_conversation(conversation: Dict[str, Any]):
     """
     ensure_data_dir()
 
-    path = get_conversation_path(conversation['id'])
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    with _lock:
+        _write_json(get_conversation_path(conversation['id']), conversation)
 
 
 def list_conversations() -> List[Dict[str, Any]]:
@@ -88,18 +135,20 @@ def list_conversations() -> List[Dict[str, Any]]:
     ensure_data_dir()
 
     conversations = []
-    for filename in os.listdir(DATA_DIR):
-        if filename.endswith('.json'):
-            path = os.path.join(DATA_DIR, filename)
-            with open(path, 'r') as f:
-                data = json.load(f)
-                # Return metadata only
-                conversations.append({
-                    "id": data["id"],
-                    "created_at": data["created_at"],
-                    "title": data.get("title", "New Conversation"),
-                    "message_count": len(data["messages"])
-                })
+    with _lock:
+        for filename in os.listdir(DATA_DIR):
+            # Skip temp files of an atomic write
+            if filename.endswith('.json') and not filename.startswith('.tmp-'):
+                path = os.path.join(DATA_DIR, filename)
+                with open(path, 'r') as f:
+                    data = json.load(f)
+                    # Return metadata only
+                    conversations.append({
+                        "id": data["id"],
+                        "created_at": data["created_at"],
+                        "title": data.get("title", DEFAULT_TITLE),
+                        "message_count": len(data["messages"])
+                    })
 
     # Sort by creation time, newest first
     conversations.sort(key=lambda x: x["created_at"], reverse=True)
@@ -115,54 +164,117 @@ def add_user_message(conversation_id: str, content: str):
         conversation_id: Conversation identifier
         content: User message content
     """
-    conversation = get_conversation(conversation_id)
-    if conversation is None:
-        raise ValueError(f"Conversation {conversation_id} not found")
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
 
-    conversation["messages"].append({
-        "role": "user",
-        "content": content
-    })
+        conversation["messages"].append({
+            "role": "user",
+            "content": content
+        })
 
-    save_conversation(conversation)
+        save_conversation(conversation)
 
 
-def add_assistant_message(
-    conversation_id: str,
+def build_assistant_message(
+    *,
+    status: str,
+    error: Optional[str],
+    council: Optional[Dict[str, Any]],
     stage1: List[Dict[str, Any]],
     stage2: List[Dict[str, Any]],
-    stage3: Dict[str, Any],
-    council: Dict[str, Any],
+    stage2_skipped: bool,
+    stage3: Optional[Dict[str, Any]],
     label_to_member: Dict[str, str],
     aggregate_rankings: List[Dict[str, Any]]
-):
+) -> Dict[str, Any]:
     """
-    Add an assistant message with all 3 stages to a conversation.
+    Assistant message with all 3 stages, keys in the stored order.
 
     Args:
-        conversation_id: Conversation identifier
-        stage1: List of individual member responses
-        stage2: List of member rankings
-        stage3: Final synthesized response
+        status: "complete", "cancelled" or "error"
+        error: Short error text or None
         council: Snapshot of the council used: {"members": [...], "chairman": {...}}
+        stage1: Individual member responses (every member, council order)
+        stage2: Member rankings ([] if skipped or not reached)
+        stage2_skipped: True when fewer than 2 answers made Stage 2 pointless
+        stage3: Final synthesized response
         label_to_member: Mapping from anonymous labels to member ids
         aggregate_rankings: Average positions per member
     """
-    conversation = get_conversation(conversation_id)
-    if conversation is None:
-        raise ValueError(f"Conversation {conversation_id} not found")
-
-    conversation["messages"].append({
+    return {
         "role": "assistant",
+        "status": status,
+        "error": error,
         "council": council,
         "stage1": stage1,
         "stage2": stage2,
+        "stage2_skipped": stage2_skipped,
         "stage3": stage3,
         "label_to_member": label_to_member,
         "aggregate_rankings": aggregate_rankings
-    })
+    }
 
-    save_conversation(conversation)
+
+def add_assistant_message(conversation_id: str, message: Dict[str, Any]):
+    """
+    Append an assistant message (see build_assistant_message) to a conversation.
+
+    Args:
+        conversation_id: Conversation identifier
+        message: The assistant message
+    """
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
+
+        conversation["messages"].append(message)
+
+        save_conversation(conversation)
+
+
+def crash_placeholder() -> Dict[str, Any]:
+    """Assistant message shown for a question whose answer was never saved."""
+    return build_assistant_message(
+        status="error",
+        error=CRASH_ERROR,
+        council=None,
+        stage1=[],
+        stage2=[],
+        stage2_skipped=False,
+        stage3=None,
+        label_to_member={},
+        aggregate_rankings=[]
+    )
+
+
+def with_missing_answers(messages: List[Dict[str, Any]], run_active: bool) -> List[Dict[str, Any]]:
+    """
+    Messages for display, with a placeholder after every unanswered question.
+
+    A user message not followed by an assistant message means the backend
+    stopped before saving the answer. The last question is left alone while
+    a run for the conversation is still active. The file is not changed.
+
+    Args:
+        messages: Stored messages of a conversation
+        run_active: True if a council run for this conversation is running
+
+    Returns:
+        New list of messages
+    """
+    result = []
+    for i, message in enumerate(messages):
+        result.append(message)
+        if message.get("role") != "user":
+            continue
+        is_last = i == len(messages) - 1
+        answered = not is_last and messages[i + 1].get("role") == "assistant"
+        if not answered and not (is_last and run_active):
+            result.append(crash_placeholder())
+    return result
 
 
 def update_conversation_title(conversation_id: str, title: str):
@@ -173,9 +285,10 @@ def update_conversation_title(conversation_id: str, title: str):
         conversation_id: Conversation identifier
         title: New title for the conversation
     """
-    conversation = get_conversation(conversation_id)
-    if conversation is None:
-        raise ValueError(f"Conversation {conversation_id} not found")
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
 
-    conversation["title"] = title
-    save_conversation(conversation)
+        conversation["title"] = title
+        save_conversation(conversation)

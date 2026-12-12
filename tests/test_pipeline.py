@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 
 import httpx
 import pytest
@@ -29,7 +30,7 @@ class FakeModels:
         self.chairman_error = chairman_error
         self.parallel_calls = []
 
-    async def query_members_parallel(self, members, messages):
+    async def query_members_parallel(self, members, messages, *, stage=None, emit=None):
         prompt = messages[-1]["content"]
         is_ranking = "FINAL RANKING:" in prompt
         models = [m["model"] for m in members]
@@ -48,7 +49,7 @@ class FakeModels:
                     results.append((f"answer {i} from {model}", None))
         return results
 
-    async def query_member(self, member, messages, timeout=None):
+    async def query_member(self, member, messages, timeout=None, *, stage=None, emit=None):
         # Single calls: the chairman and the title model
         if "Generate a very short title" in messages[-1]["content"]:
             return "Test Title", None
@@ -70,7 +71,7 @@ def fake(monkeypatch):
 def _run(user_query="Q?", members=MEMBERS):
     async def go():
         s1 = await council.stage1_collect_responses(user_query, members)
-        s2, l2m = await council.stage2_collect_rankings(user_query, s1, members)
+        s2, l2m = await council.stage2_collect_rankings(user_query, s1, members, rng=random.Random(7))
         agg = council.calculate_aggregate_rankings(s2, l2m)
         s3 = await council.stage3_synthesize_final(user_query, s1, s2, members, CHAIRMAN)
         return s1, s2, l2m, agg, s3
@@ -88,12 +89,15 @@ def test_same_model_twice_gives_separate_entries(fake):
     assert s1[2]["content"] == "answer 2 from a/same"
     assert f.parallel_calls[0][0] == ["a/same", "b/other", "a/same"]
 
-    assert l2m == {"A": "m1", "B": "m2", "C": "m3"}
+    # Labels are assigned after a shuffle; every answer gets one
+    assert sorted(l2m) == ["A", "B", "C"]
+    assert sorted(l2m.values()) == ["m1", "m2", "m3"]
+    # Rankers stay in council order
     assert [e["member_id"] for e in s2] == ["m1", "m2", "m3"]
     assert all(e["parsed_ranking"] == ["B", "A"] for e in s2)
     assert agg == [
-        {"member_id": "m2", "avg_position": 1.0, "votes": 3},
-        {"member_id": "m1", "avg_position": 2.0, "votes": 3},
+        {"member_id": l2m["B"], "avg_position": 1.0, "votes": 3},
+        {"member_id": l2m["A"], "avg_position": 2.0, "votes": 3},
     ]
     assert s3 == {"member_id": "chairman", "content": "synthesis by c/chair", "error": None}
 
@@ -105,8 +109,9 @@ def test_one_member_failing_does_not_stop_others(fake):
     assert s1[1] == {"member_id": "m2", "content": None, "error": "Timeout"}
     assert s1[0]["content"] and s1[2]["content"]
 
-    # Only successful answers are labelled, in council order
-    assert l2m == {"A": "m1", "B": "m3"}
+    # Only successful answers are labelled
+    assert sorted(l2m) == ["A", "B"]
+    assert sorted(l2m.values()) == ["m1", "m3"]
     # Only members that answered stage 1 rank
     assert f.parallel_calls[1][0] == ["a/same", "a/same"]
     assert [e["member_id"] for e in s2] == ["m1", "m3"]
@@ -138,7 +143,7 @@ def test_chairman_prompt_uses_member_labels(fake, monkeypatch):
     fake()
     seen = {}
 
-    async def chairman_call(member, messages, timeout=None):
+    async def chairman_call(member, messages, timeout=None, *, stage=None, emit=None):
         seen["prompt"] = messages[-1]["content"]
         return "ok", None
 
@@ -166,7 +171,7 @@ def test_all_stage1_fail_gives_empty_stage2(fake):
 def test_parallel_results_by_position_with_duplicates(monkeypatch):
     calls = []
 
-    async def fake_query(member, messages, timeout=None):
+    async def fake_query(member, messages, timeout=None, *, stage=None, emit=None):
         calls.append(member["model"])
         if len(calls) == 2:
             raise RuntimeError("boom")
@@ -250,21 +255,28 @@ def test_stream_persists_metadata(fake, client):
     conv = client.post("/api/conversations", json={}).json()
     response = client.post(f"/api/conversations/{conv['id']}/message/stream", json={"content": "Q?"})
     events = _read_events(response)
-    types = [e["type"] for e in events]
+    # title_complete may come at any point after stage1_start
+    types = [e["type"] for e in events if e["type"] != "title_complete"]
     assert types == [
         "stage1_start", "stage1_complete", "stage2_start", "stage2_complete",
-        "stage3_start", "stage3_complete", "title_complete", "complete",
+        "stage3_start", "stage3_complete", "complete",
     ]
-    assert events[1]["metadata"]["council"] == {"members": MEMBERS, "chairman": CHAIRMAN}
-    assert events[3]["metadata"]["label_to_member"] == {"A": "m1", "B": "m3"}
+    assert [e["type"] for e in events].count("title_complete") == 1
+    by_type = {e["type"]: e for e in events}
+    assert by_type["stage1_complete"]["metadata"]["council"] == {"members": MEMBERS, "chairman": CHAIRMAN}
+    label_to_member = by_type["stage2_complete"]["metadata"]["label_to_member"]
+    assert sorted(label_to_member.values()) == ["m1", "m3"]
 
     saved = client.get(f"/api/conversations/{conv['id']}").json()
     message = saved["messages"][1]
     assert list(message) == [
-        "role", "council", "stage1", "stage2", "stage3", "label_to_member", "aggregate_rankings",
+        "role", "status", "error", "council", "stage1", "stage2", "stage2_skipped",
+        "stage3", "label_to_member", "aggregate_rankings",
     ]
-    assert message["label_to_member"] == {"A": "m1", "B": "m3"}
-    assert message["aggregate_rankings"] == events[3]["metadata"]["aggregate_rankings"]
+    assert message["status"] == "complete" and message["error"] is None
+    assert message["stage2_skipped"] is False
+    assert message["label_to_member"] == label_to_member
+    assert message["aggregate_rankings"] == by_type["stage2_complete"]["metadata"]["aggregate_rankings"]
     assert message["stage1"][1]["error"] == "Timeout"
     assert saved["title"] == "Test Title"
 
@@ -278,7 +290,9 @@ def test_stream_all_members_fail_finishes_cleanly(fake, client):
     assert "error" not in [e["type"] for e in events]
 
     message = client.get(f"/api/conversations/{conv['id']}").json()["messages"][1]
+    assert message["status"] == "complete"
     assert message["stage2"] == []
+    assert message["stage2_skipped"] is True
     assert message["label_to_member"] == {}
     assert message["aggregate_rankings"] == []
     assert message["stage3"]["content"] is None

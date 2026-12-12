@@ -31,3 +31,23 @@ export function describeEntry(entry, council) {
     error: entry.error ?? null,
   };
 }
+
+/**
+ * Status of a stage entry: waiting | writing | done | error | cancelled.
+ * Live entries carry an explicit `status`; persisted ones are derived.
+ */
+export function entryStatus(entry) {
+  if (!entry) return 'waiting';
+  if (entry.status) return entry.status;
+  if (entry.error === 'Cancelled') return 'cancelled';
+  if (entry.error) return 'error';
+  return 'done';
+}
+
+export const STATUS_TITLES = {
+  waiting: 'Waiting',
+  writing: 'Writing',
+  done: 'Done',
+  error: 'Error',
+  cancelled: 'Cancelled',
+};
