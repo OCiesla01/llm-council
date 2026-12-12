@@ -25,7 +25,6 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 - Z.ai usage in streaming is unverified (`include_usage` is off for zai); its cost and tokens are not confirmed.
 - `data/models.json` supports one flat price per model (no peak or long-context tiers).
 - The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
-- `npm audit` reports 18 vulnerabilities (1 critical) after npm install - fixing changes dependencies, needs user approval.
 - On Windows PowerShell use `npm.cmd` if script execution is disabled.
 - Ctrl+Shift+O may be reserved by some browsers.
 - A new run may overlap a previous run that is still saving if it does not close within `CLOSE_TIMEOUT` (single user, accepted).
@@ -150,3 +149,4 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - Keyboard shortcuts: Ctrl+Shift+O, Ctrl+K, Esc (only without open dialogs)
   - Conversation saved only on the first message (draft until then; a rejected first send removes it)
   - Live check passed (user): "reszta działa"
+- npm audit fix (after stage 7): 18 vulnerabilities fixed without breaking upgrades (vite 7.3.8, transitive patches); npm audit reports 0; live check passed (user)
