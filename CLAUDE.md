@@ -197,7 +197,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `components/Stage1.jsx`: shows the persona name next to the model label and a collapsed "Persona" block with the prompt.
 - Theme: CSS variables in `index.css` (`:root` light, `[data-theme='dark']` dark); `settings.theme` null follows the system. `localStorage` `council.theme` mirrors the value so the script in `index.html` sets `data-theme` before first paint.
 - Currency comes from settings. The old localStorage `council.currency` is migrated once on load, then removed.
-- App icon: `frontend/public/llm-council-icon.png` (`rel=icon` in `index.html`); title "LLM Council".
+- App icon: `frontend/public/icon.png` (user-made; `rel=icon` and `apple-touch-icon` in `index.html` use `?v=2` for cache busting). Title and UI name: "Agora" (the repo, folder and internal keys such as `council.*` stay as they are).
 
 **UI polish (stage 7)**
 - Narrow window: below 760px (`NARROW_QUERY` `(max-width: 759px)` in `App.jsx`) the sidebar is a drawer opened with ☰; the drawer closes when the window gets wide. Layout heights use `100dvh`.
@@ -283,6 +283,13 @@ The council and chairman are chosen in the UI and saved as presets in `data/sett
 - To set up: add the variables you need to the existing `.env`. Do not overwrite `.env` with `.env.example`.
 - The key mode in settings selects one mode for the whole council; each run snapshots it. Direct mode needs a key for every vendor in the council; a missing one makes that member fail with `No API key for <provider>`.
 - Agents never read `.env*` (hook).
+
+### Desktop launcher (`scripts/`)
+- `launch.ps1`: builds the frontend when it is stale (`npm run build`, `npm ci` if node_modules is missing); starts the backend (`uv run python -m backend.main`) and the UI (`vite preview` on localhost:5173, strict port) hidden; waits up to 45 s for both; opens Microsoft Edge with `--app` and its own profile `data/app-profile`; when the window closes, stops the servers it started. If they are already running it only opens a window. A named mutex stops a double start. If Edge is missing it opens the default browser and tells the user to run `stop.ps1`. Logs in `data/logs` (`launcher.log`, `backend.log`, `frontend.log`, `build.log`).
+- The UI must stay on `http://localhost:5173` (not 127.0.0.1): the backend's CORS allows only that origin.
+- `stop.ps1`: stops the processes listening on 8001 and 5173 that belong to this repo; other programs on those ports are left alone.
+- `make-icon.ps1`: builds `scripts/agora-v2.ico` (16-256 px, System.Drawing) from `frontend/public/icon.png`. The file name is bumped when the icon changes, to bust the Windows icon cache.
+- `create-shortcut.ps1`: creates `Agora.lnk` on the Desktop (overwrites it); it runs `launch.ps1` with Windows PowerShell, `-WindowStyle Hidden`.
 
 ## Common Gotchas
 

@@ -105,7 +105,7 @@ export default function Sidebar({
         aria-label={drawerOpen ? 'Conversations' : undefined}
       >
         <div className="sidebar-header">
-          <h1>LLM Council</h1>
+          <h1>Agora</h1>
           <button
             ref={newButtonRef}
             className="new-conversation-btn"

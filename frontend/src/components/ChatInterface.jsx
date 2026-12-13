@@ -197,7 +197,7 @@ export default function ChatInterface({
             <p>Loading conversation...</p>
           ) : (
             <>
-              <h2>Welcome to LLM Council</h2>
+              <h2>Welcome to Agora</h2>
               <p>Create a new conversation to get started</p>
             </>
           )}
@@ -224,7 +224,7 @@ export default function ChatInterface({
         {conversation.messages.length === 0 ? (
           <div className="empty-state">
             <h2>Start a conversation</h2>
-            <p>Ask a question to consult the LLM Council</p>
+            <p>Ask a question to consult the Agora</p>
           </div>
         ) : (
           conversation.messages.map((msg, index) => (
@@ -241,7 +241,7 @@ export default function ChatInterface({
               ) : (
                 <div className="assistant-message">
                   <div className="message-label">
-                    LLM Council
+                    Agora
                     {msg.status === 'cancelled' && (
                       <span className="cancelled-badge">Cancelled</span>
                     )}
