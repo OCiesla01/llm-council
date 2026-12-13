@@ -428,7 +428,8 @@ function App() {
       if (isDialogOpen()) return; // dialogs, popovers and the drawer own the keyboard
       const key = e.key.toLowerCase();
       const ctrlOnly = e.ctrlKey && !e.altKey && !e.metaKey;
-      if (ctrlOnly && e.shiftKey && key === 'o') {
+      // e.code keeps Alt+N working on any layout; ctrlKey false excludes AltGr (Ctrl+Alt).
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyN') {
         e.preventDefault();
         shortcutRef.current.newConversation?.();
       } else if (ctrlOnly && !e.shiftKey && key === 'k') {

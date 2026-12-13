@@ -270,9 +270,13 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
     history = build_history(conversation["messages"])
     generate_title = conversation.get("title", storage.DEFAULT_TITLE) == storage.DEFAULT_TITLE
 
-    # The question is saved right away; the run saves the answer when it ends.
+    # The question is saved right away; the run saves the answer when it ends,
+    # right after this question (by id), even if a stopped run saves late.
     # False: the conversation was deleted after the check above
-    if not await asyncio.to_thread(storage.add_user_message, conversation_id, request.content):
+    question_id = storage.new_message_id()
+    if not await asyncio.to_thread(
+        storage.add_user_message, conversation_id, request.content, question_id
+    ):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     run = CouncilRun(
@@ -284,6 +288,7 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
         generate_title=generate_title,
         key_mode=key_mode,
         answer_length=answer_length,
+        question_id=question_id,
     )
     return RunStreamResponse(run)
 

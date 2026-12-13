@@ -249,9 +249,9 @@ def test_delete_stops_active_run_first(fakes, monkeypatch):
     saved = []
     real_add = storage.add_assistant_message
 
-    def add(conversation_id, message):
+    def add(conversation_id, message, *args):
         saved.append(message)
-        real_add(conversation_id, message)
+        real_add(conversation_id, message, *args)
 
     monkeypatch.setattr(storage, "add_assistant_message", add)
 
@@ -285,10 +285,10 @@ def test_delete_when_run_does_not_close_in_time(fakes, monkeypatch, capsys):
     results = []
     real_add = storage.add_assistant_message
 
-    def slow_add(conversation_id, message):
+    def slow_add(conversation_id, message, *args):
         # The run's save hangs (worker thread) past CLOSE_TIMEOUT
         release.wait(5)
-        results.append(real_add(conversation_id, message))
+        results.append(real_add(conversation_id, message, *args))
         return results[-1]
 
     monkeypatch.setattr(storage, "add_assistant_message", slow_add)
@@ -327,9 +327,9 @@ def test_stream_conversation_deleted_before_question_saved(client, fakes, monkey
     conv = _new(client)
     real_add = storage.add_user_message
 
-    def add_after_delete(conversation_id, content):
+    def add_after_delete(conversation_id, content, *args):
         storage.delete_conversation(conversation_id)
-        return real_add(conversation_id, content)
+        return real_add(conversation_id, content, *args)
 
     monkeypatch.setattr(storage, "add_user_message", add_after_delete)
     response = client.post(f"/api/conversations/{conv}/message/stream", json={"content": "Q?"})

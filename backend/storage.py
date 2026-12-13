@@ -6,6 +6,7 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -209,13 +210,23 @@ def list_conversations() -> List[Dict[str, Any]]:
     return conversations
 
 
-def add_user_message(conversation_id: str, content: str) -> bool:
+def new_message_id() -> str:
+    """Id of a stored user message (its answer is saved right after it)."""
+    return uuid.uuid4().hex
+
+
+def add_user_message(conversation_id: str, content: str, message_id: Optional[str] = None) -> bool:
     """
     Add a user message to a conversation.
+
+    The message gets an "id" so the run answering it can save its assistant
+    message right after it, even if a newer question was saved in between
+    (see add_assistant_message). Messages saved before this have no id.
 
     Args:
         conversation_id: Conversation identifier
         content: User message content
+        message_id: Id for the message (generated if None)
 
     Returns:
         False if the conversation does not exist (e.g. just deleted)
@@ -227,7 +238,8 @@ def add_user_message(conversation_id: str, content: str) -> bool:
 
         conversation["messages"].append({
             "role": "user",
-            "content": content
+            "content": content,
+            "id": message_id or new_message_id()
         })
 
         return save_conversation(conversation)
@@ -279,24 +291,56 @@ def build_assistant_message(
     }
 
 
-def add_assistant_message(conversation_id: str, message: Dict[str, Any]) -> bool:
+def _answer_slot(messages: List[Dict[str, Any]], question_id: Optional[str]) -> Optional[int]:
     """
-    Append an assistant message (see build_assistant_message) to a conversation.
+    Index where the answer to a question goes; None if it is already answered.
+
+    The slot is right after the user message with this id (before any newer
+    question). Without an id, or when no message has it, the answer is
+    appended (old callers and conversations).
+    """
+    if question_id is not None:
+        for i, message in enumerate(messages):
+            if message.get("role") == "user" and message.get("id") == question_id:
+                slot = i + 1
+                if slot < len(messages) and messages[slot].get("role") == "assistant":
+                    return None
+                return slot
+    return len(messages)
+
+
+def add_assistant_message(
+    conversation_id: str,
+    message: Dict[str, Any],
+    question_id: Optional[str] = None
+) -> bool:
+    """
+    Save an assistant message (see build_assistant_message) as the answer to a question.
+
+    With question_id the message goes right after that user message, so a
+    run that saves late (a newer question was stored while it was stopping)
+    still lands next to its own question. A question that already has an
+    answer gets no second one. Without question_id the message is appended.
 
     Args:
         conversation_id: Conversation identifier
         message: The assistant message
+        question_id: Id of the user message it answers (add_user_message)
 
     Returns:
         False if the conversation does not exist (deleted while the run was
-        still saving); nothing is written
+        still saving) or the question is already answered; nothing is written
     """
     with _lock:
         conversation = get_conversation(conversation_id)
         if conversation is None:
             return False
 
-        conversation["messages"].append(message)
+        messages = conversation["messages"]
+        slot = _answer_slot(messages, question_id)
+        if slot is None:
+            return False
+        messages.insert(slot, message)
 
         return save_conversation(conversation)
 

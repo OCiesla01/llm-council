@@ -53,10 +53,13 @@ class CouncilRun:
         generate_title: bool = False,
         rng: Optional[random.Random] = None,
         key_mode: Optional[str] = None,
-        answer_length: Optional[str] = None
+        answer_length: Optional[str] = None,
+        question_id: Optional[str] = None
     ):
         self.conversation_id = conversation_id
         self.user_query = user_query
+        # Id of the stored user message; the answer is saved right after it
+        self.question_id = question_id
         self.members = members
         self.chairman = chairman
         self.council = {"members": members, "chairman": chairman}
@@ -320,9 +323,13 @@ class CouncilRun:
                     await asyncio.to_thread(storage.update_conversation_title, self.conversation_id, title)
                 except Exception as e:
                     print(f"Error saving title: {type(e).__name__}")
+            # Saved right after its own question, even when a newer question
+            # was stored while this run was stopping (late save).
             # False: the conversation was deleted (DELETE did not wait for this
             # run to close); nothing to save into, which is not an error
-            await asyncio.to_thread(storage.add_assistant_message, self.conversation_id, message)
+            await asyncio.to_thread(
+                storage.add_assistant_message, self.conversation_id, message, self.question_id
+            )
             self.saved_message = message
         except Exception as e:
             print(f"Error saving council result: {type(e).__name__}")

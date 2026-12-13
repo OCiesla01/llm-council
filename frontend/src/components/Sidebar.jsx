@@ -109,8 +109,8 @@ export default function Sidebar({
           <button
             ref={newButtonRef}
             className="new-conversation-btn"
-            title="New conversation (Ctrl+Shift+O)"
-            aria-keyshortcuts="Control+Shift+O"
+            title="New conversation (Alt+N)"
+            aria-keyshortcuts="Alt+N"
             onClick={handleNew}
           >
             + New Conversation

@@ -68,7 +68,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `generate_conversation_title()`: title model, 30 s timeout; falls back to "New Conversation"
 
 **`run.py`** - one council run (stage 3)
-- `CouncilRun(conversation_id, user_query, members, chairman, *, history, generate_title)`: the whole pipeline runs in ONE asyncio task (`_main`), created with `asyncio.create_task` **outside** the response's anyio scope. A client disconnect does not cancel it directly.
+- `CouncilRun(conversation_id, user_query, members, chairman, *, history, generate_title, question_id)`: the whole pipeline runs in ONE asyncio task (`_main`), created with `asyncio.create_task` **outside** the response's anyio scope. A client disconnect does not cancel it directly.
 - **Single writer**: `_finalize` saves exactly one assistant message (`storage.add_assistant_message`) with status `complete`, `cancelled` or `error`, then sends the terminal event. A cancelled run sends none (the client is gone).
 - `_emit` is the only sink: it queues the event for the client (`events`, `None` = end of stream) and folds `member_*` events into the partial state, so a cancelled run saves the text that already arrived (`_entry` marks unfinished entries `error: "Cancelled"`).
 - `start()` starts the task (once) and registers it in `ACTIVE_RUNS` (strong refs by conversation id). `stop()` cancels it (idempotent; no-op after finalizing). `wait_closed()` waits until the message is saved and the stream ended.
@@ -84,7 +84,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Each conversation: `{id, created_at, title, messages[]}`
 - `_lock` (RLock) wraps every read-modify-write (calls come from worker threads via `asyncio.to_thread`)
 - `_write_json`: temp file in the same directory, then `os.replace`, retried 3 times on PermissionError (Windows antivirus/indexer)
-- `add_user_message` runs when the request arrives, so the question is saved before the answer
+- `add_user_message(conversation_id, content, message_id=None)` runs when the request arrives, so the question is saved before the answer. User messages carry `id` (uuid hex; keys `role, content, id`).
+- `add_assistant_message(conversation_id, message, question_id=None)` inserts the answer right after its own question (before any newer question), never duplicates an answer, and appends when there is no or an unknown `question_id` (old conversations). `CouncilRun` takes `question_id` from the endpoint. This fixes the message-order race (user1, user2, assistant1, assistant2).
 - Assistant messages, keys in stored order: `role, status ("complete"|"cancelled"|"error"), error, council, stage1, stage2, stage2_skipped, stage3, label_to_member, aggregate_rankings, usage, created_at` (`build_assistant_message`)
 - `council` is the snapshot used for that message: `{members, chairman}`. Metadata is persisted, so it is visible after a page refresh.
 - `usage`: usage records of every call made for the message, including the title call; `created_at`: timezone-aware local ISO time of the save
@@ -213,7 +214,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - IME guards: Enter does not send while `isComposing` or keyCode 229.
 - `components/Markdown.jsx`: code blocks get a copy button (`code-copy`, shows Copied / Copy failed).
 - Sidebar (`conversationGroups.js`): search, and date groups (Today, Yesterday, Earlier this week, Older). Naive `created_at` (no Z or offset) is parsed as UTC.
-- Shortcuts (`shortcuts.js`, handled in `App.jsx`): Ctrl+Shift+O new conversation, Ctrl+K focus the input, Esc stops the running answer (focus in the chat, no dialog open). Ctrl+Shift+O may be reserved by some browsers.
+- Shortcuts (`shortcuts.js`, handled in `App.jsx`): Alt+N new conversation, Ctrl+K focus the input, Esc stops the running answer (focus in the chat, no dialog open).
 - Draft conversation: "New conversation" opens a local draft (`DRAFT_CONV`, `draftOpen`); nothing is saved until the first send. The conversation is created on the first send; Stop during the create aborts it. A 400 or 422 on the first send deletes the new conversation and restores the draft text.
 
 **Styling (`*.css`)**
@@ -312,7 +313,7 @@ The council and chairman are chosen in the UI and saved as presets in `data/sett
 
 ## Testing Notes
 
-Tests live in `tests/` (308 tests). Run `uv run pytest -q` from the repo root. Tests use mocks only (mock streams, `httpx.MockTransport` for adapters, no network); never add tests that call real providers.
+Tests live in `tests/` (312 tests). Run `uv run pytest -q` from the repo root. Tests use mocks only (mock streams, `httpx.MockTransport` for adapters, no network); never add tests that call real providers.
 - `tests/conftest.py` (autouse): data paths (conversations, settings, models, catalog cache) point at `tmp_path`, `KEY_MODE` is forced to openrouter, and every real httpx transport raises. The pricing and NBP modules take a `_transport` for mocks.
 
 ## Data Flow Summary

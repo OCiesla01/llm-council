@@ -19,14 +19,12 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
 
 ## Open decisions
 - Stage 3 follow-ups (still open):
-  - Rare race on the `wait_for` timeout can store the messages in the order user1, user2, assistant1, assistant2.
   - Stop does not stop billing for every provider (e.g. Google, per OpenRouter docs).
   - uvicorn: Stop detection relies on ASGI spec 2.3 (Starlette 0.50); re-test Stop after any uvicorn upgrade (spec 2.4 risk).
 - Z.ai usage in streaming is unverified (`include_usage` is off for zai); its cost and tokens are not confirmed.
 - `data/models.json` supports one flat price per model (no peak or long-context tiers).
 - The `tests_gate` hook calls `uv`, which is not on the Claude app's PATH until the app restarts.
 - On Windows PowerShell use `npm.cmd` if script execution is disabled.
-- Ctrl+Shift+O may be reserved by some browsers.
 - A new run may overlap a previous run that is still saving if it does not close within `CLOSE_TIMEOUT` (single user, accepted).
 
 ## Decisions
@@ -148,7 +146,7 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - Cost per member in tab tooltips; IME Enter guards
   - Copy button on code blocks (`Markdown.jsx`)
   - Sidebar search and date groups (Today, Yesterday, Earlier this week, Older)
-  - Keyboard shortcuts: Ctrl+Shift+O, Ctrl+K, Esc (only without open dialogs)
+  - Keyboard shortcuts: Alt+N, Ctrl+K, Esc (only without open dialogs)
   - Conversation saved only on the first message (draft until then; a rejected first send removes it)
   - Live check passed (user): "reszta działa"
 - npm audit fix (after stage 7): 18 vulnerabilities fixed without breaking upgrades (vite 7.3.8, transitive patches); npm audit reports 0; live check passed (user)
@@ -157,3 +155,4 @@ Stages 3 and 4 touch the same adapters; they may be combined if the user agrees.
   - `scripts/stop.ps1` (stops only repo processes on 8001 and 5173), `scripts/make-icon.ps1` (icon.png to `agora-v2.ico`), `scripts/create-shortcut.ps1` (Desktop "Agora.lnk")
   - App renamed to Agora in the UI (title, headings, favicon `icon.png?v=2`); new icon
   - Live check passed (user)
+- Follow-ups after Agora: message-order race fixed (answers saved after their own question via question id); new-conversation shortcut Alt+N; 312 tests; live check passed (user)

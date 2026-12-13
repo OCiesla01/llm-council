@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import random
 from datetime import datetime
 
@@ -119,9 +120,9 @@ def env(monkeypatch, tmp_path):
     saves = []
     real_add = storage.add_assistant_message
 
-    def counting_add(conversation_id, message):
+    def counting_add(conversation_id, message, *args):
         saves.append(message)
-        real_add(conversation_id, message)
+        real_add(conversation_id, message, *args)
 
     monkeypatch.setattr(storage, "add_assistant_message", counting_add)
 
@@ -1193,3 +1194,138 @@ def test_direct_mode_fully_priced_run_never_fetches_catalog(env, monkeypatch):
     usage = saves[0]["usage"]
     assert all(r["cost_source"] == "estimated" for r in usage)
     assert usage[0]["cost_usd"] == pytest.approx(8 / 1_000_000)
+
+
+# --- a late save lands right after its own question ---
+
+def _late_save_race(env, default_council, monkeypatch, a_saves_first):
+    """
+    Question A's run finishes, but its save hangs past CLOSE_TIMEOUT while
+    question B is posted (B stops A, gives up waiting and saves its question).
+    """
+    import threading
+
+    from backend import main
+    from backend.main import SendMessageRequest
+
+    install, saves = env
+    install()
+    default_council(MEMBERS, CHAIRMAN)
+    storage.create_conversation("c1")
+    monkeypatch.setattr(main, "CLOSE_TIMEOUT", 0.1)
+
+    entered, release = threading.Event(), threading.Event()
+    results = []
+    inner_add = storage.add_assistant_message
+
+    def slow_first_add(conversation_id, message, *args):
+        if not entered.is_set():
+            # Run A's save (worker thread) hangs until released
+            entered.set()
+            release.wait(5)
+        inner_add(conversation_id, message, *args)
+        results.append(saved_messages())
+
+    monkeypatch.setattr(storage, "add_assistant_message", slow_first_add)
+
+    async def go():
+        a = (await main.send_message_stream("c1", SendMessageRequest(content="A"))).run
+        a.start()
+        await asyncio.to_thread(entered.wait, 5)
+        # B arrives while A is finalizing: stop() is a no-op and the wait times out
+        b = (await main.send_message_stream("c1", SendMessageRequest(content="B"))).run
+        assert a.phase == "finalizing"
+        mid = saved_messages()
+        if a_saves_first:
+            release.set()
+            await asyncio.wait_for(a.wait_closed(), 5)
+        b.start()
+        await asyncio.wait_for(b.wait_closed(), 5)
+        if not a_saves_first:
+            release.set()
+            await asyncio.wait_for(a.wait_closed(), 5)
+        c = (await main.send_message_stream("c1", SendMessageRequest(content="C"))).run
+        return a, b, c, mid
+
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("a_saves_first", [True, False])
+def test_late_save_lands_after_its_own_question(env, default_council, monkeypatch, a_saves_first):
+    a, b, c, mid = _late_save_race(env, default_council, monkeypatch, a_saves_first)
+    assert a.status == "complete" and b.status == "complete"
+
+    # While A was still saving, B's question was already stored after A's
+    assert [(m["role"], m.get("content")) for m in mid] == [("user", "A"), ("user", "B")]
+
+    messages = saved_messages()
+    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant", "user"]
+    assert [messages[0]["content"], messages[2]["content"], messages[4]["content"]] == ["A", "B", "C"]
+    assert messages[1] is not None and messages[1] == a.saved_message
+    assert messages[3] == b.saved_message
+    # Every user message has its own id; each run knows the id of its question
+    assert [m["id"] for m in messages if m["role"] == "user"] == [a.question_id, b.question_id, c.question_id]
+    assert len({a.question_id, b.question_id, c.question_id}) == 3
+
+    # The third question gets both earlier exchanges, in order
+    final = "final by p/chair"
+    assert c.history == [
+        {"role": "user", "content": "A"}, {"role": "assistant", "content": final},
+        {"role": "user", "content": "B"}, {"role": "assistant", "content": final},
+    ]
+    # Only C (still unanswered, its run never started) gets a crash placeholder
+    repaired = storage.with_missing_answers(messages, run_active=False)
+    assert [m["role"] for m in repaired] == ["user", "assistant"] * 3
+    assert repaired[5]["error"] == storage.CRASH_ERROR
+    assert storage.with_missing_answers(messages, run_active=True) == messages
+
+
+def test_add_assistant_message_goes_after_its_question(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path))
+    storage.create_conversation("c1")
+    storage.add_user_message("c1", "A", "qa")
+    storage.add_user_message("c1", "B", "qb")
+    storage.add_user_message("c1", "C")  # generated id
+
+    assert storage.add_assistant_message("c1", {"role": "assistant", "n": "b"}, "qb") is True
+    assert storage.add_assistant_message("c1", {"role": "assistant", "n": "a"}, "qa") is True
+    messages = saved_messages()
+    assert [m.get("id", m.get("n")) for m in messages[:4]] == ["qa", "a", "qb", "b"]
+    assert messages[4]["content"] == "C" and isinstance(messages[4]["id"], str) and messages[4]["id"]
+
+    # Single writer: an answered question never gets a second answer
+    assert storage.add_assistant_message("c1", {"role": "assistant", "n": "dup"}, "qa") is False
+    assert len(saved_messages()) == 5
+
+    # Unknown id (or none): appended, as before
+    assert storage.add_assistant_message("c1", {"role": "assistant", "n": "x"}, "nope") is True
+    assert saved_messages()[-1]["n"] == "x"
+
+    # Deleted conversation: still a no-op
+    storage.delete_conversation("c1")
+    assert storage.add_assistant_message("c1", {"role": "assistant"}, "qa") is False
+    assert not os.path.exists(storage.get_conversation_path("c1"))
+
+
+def test_old_format_conversation_without_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path))
+    old = [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "stage1": [], "stage2": [], "stage3": {"model": "x", "response": "a1"}},
+        {"role": "user", "content": "q2"},
+    ]
+    storage.save_conversation({"id": "old", "created_at": "2025-01-01T00:00:00", "title": "T", "messages": old})
+
+    # A save without a question id is appended, like before
+    assert storage.add_assistant_message("old", {"role": "assistant", "status": "complete",
+                                                 "stage3": {"content": "a2"}}) is True
+    storage.add_user_message("old", "q3", "q3id")
+    messages = saved_messages("old")
+    assert messages[:3] == old
+    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant", "user"]
+    assert council.build_history(messages) == [
+        {"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2"}, {"role": "assistant", "content": "a2"},
+    ]
+    assert storage.add_assistant_message("old", {"role": "assistant", "n": 3}, "q3id") is True
+    assert saved_messages("old")[-1] == {"role": "assistant", "n": 3}
